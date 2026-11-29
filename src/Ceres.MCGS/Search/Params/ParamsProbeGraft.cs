@@ -91,7 +91,8 @@ public record ParamsProbeGraft
   /// traces, no campaigns) writes only the graph's attention snapshot and never requests a window.
   /// </summary>
   public bool AdvocateDirectedVisitsEnabled => AdvocateMode == AdvocateModeType.Active
-                                            && (AdvocateTracePlies > 0 || AdvocateMaxCampaignsPerMove > 0);
+                                            && (AdvocateTracePlies > 0 || AdvocateMaxCampaignsPerMove > 0
+                                             || AdvocateTraceAlwaysVisits > 0);
 
   /// <summary>
   /// True when this configuration may run with Execution.DualOverlappedIterators: every active
@@ -252,6 +253,72 @@ public record ParamsProbeGraft
   /// <summary>Plies of PV materialized beyond a frontier, 1 visit per ply (0 = no traces;
   /// traces are directed visits and forbid overlapped iterators).</summary>
   public int AdvocateTracePlies = 6;
+
+  /// <summary>
+  /// "Trace every new line" (continuous dual-probe advocate only; 0 = off): the number
+  /// of visits per ply forced along EVERY new principal variation reported by the root Dissenter
+  /// search whose first move is not the search favourite - with no margin gate and no engagement.
+  /// The alpha-beta score is not used at all: the line is only offered to the network, whose own
+  /// evaluations of the positions on it then decide (ordinary backup). Motivation: deep forcing
+  /// lines that the alpha-beta search finds but cannot value (so the margin gate never opens)
+  /// while the network values them correctly once it is shown them. Cost: at most
+  /// visits x plies evaluations per new line, within AdvocateTraceBudgetFraction.
+  /// </summary>
+  public int AdvocateTraceAlwaysVisits = 0;
+
+  /// <summary>Number of passes over the line per trace. One pass leaves only one or two accepted visits per
+  /// ply on freshly created nodes (visits sent in one batch to a not yet evaluated node collapse), so
+  /// repeated passes are what deposits more visits at the end of the line.</summary>
+  public int AdvocateTraceAlwaysPasses = 4;
+
+  /// <summary>If the passes after the first are applied as one batch per pass (DirectedVisits.ApplyLineBatched)
+  /// instead of one small network batch per ply. The first pass stays sequential because it creates the nodes.</summary>
+  public bool AdvocateTraceAlwaysBatchPasses = true;
+
+  /// <summary>If positive, a one-line summary of the trace mode over all searches so far in this process is
+  /// written (yellow) at most once per this many seconds (ProbeGraftTraceLog). 0 = off.</summary>
+  public int AdvocateTraceLogIntervalSeconds = 0;
+
+  /// <summary>
+  /// Trace-only mode: the continuous root Dissenter search runs and its lines are traced
+  /// (AdvocateTraceAlwaysVisits), and nothing else of the advocate is active: no favourite-monitor
+  /// search, no verdicts, no engagement, attention entries or campaigns. Use MakeTraceOnly.
+  /// </summary>
+  public bool AdvocateTraceOnly = false;
+
+  /// <summary>
+  /// Parameters for the trace-only mode: every new line of the Dissenter's root search whose first move
+  /// is not the search favourite is offered to the search (passes x visitsPerPly forced visits along it);
+  /// no alpha-beta value is used. Tested 2026-11-28 with 4 passes of 8 visits (hard suites, C1).
+  /// </summary>
+  public static ParamsProbeGraft MakeTraceOnly(string probeSourceID, int passes = 4, int visitsPerPly = 8, int logIntervalSeconds = 0)
+    => new ParamsProbeGraft
+    {
+      Mode = ModeType.Disabled,
+      ProbeSourceID = probeSourceID,
+      AdvocateMode = AdvocateModeType.Active,
+      AdvocateDualProbes = true,          // the continuous form is built on the dual-probe machinery (only the root slot is used)
+      AdvocateContinuousProbes = true,
+      AdvocateTraceOnly = true,
+      AdvocateTraceAlwaysVisits = visitsPerPly,
+      AdvocateTraceAlwaysPasses = passes,
+      AdvocateTraceLogIntervalSeconds = logIntervalSeconds,
+      AdvocateTracePlies = 0,
+      AdvocateMaxCampaignsPerMove = 0,
+      AdvocateRootAttention = false,
+      AdvocateInterior = false,
+      AllowPriorNudges = false,
+      EnableStatsSummary = false,
+    };
+
+  /// <summary>Maximum plies of the principal variation traced by AdvocateTraceAlwaysVisits.</summary>
+  public int AdvocateTraceAlwaysPlies = 30;
+
+  /// <summary>Minimum Dissenter depth of a principal variation for it to be traced.</summary>
+  public int AdvocateTraceAlwaysMinDepth = 16;
+
+  /// <summary>Maximum number of such traces per search.</summary>
+  public int AdvocateTraceAlwaysMaxPerMove = 20;
 
   /// <summary>Attention entries on the frontier edge plus this many successor PV edges.</summary>
   public int AdvocateAttnPlies = 2;

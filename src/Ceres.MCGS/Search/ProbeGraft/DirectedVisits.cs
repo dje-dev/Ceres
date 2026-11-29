@@ -248,6 +248,71 @@ internal static class DirectedVisits
 
 
   /// <summary>
+  /// One BATCHED pass over a line whose edges already exist (as after ApplyLine): one probe spec per ply,
+  /// evaluated in as few network batches as the per-call visit cap allows, instead of one small batch per
+  /// ply. Stops at the first ply whose edge is not yet expanded. VisitsApplied is the growth of the
+  /// search root's N (the visits actually added).
+  /// </summary>
+  internal static Outcome ApplyLineBatched(MCGSIterator iterator, GNode anchor, IReadOnlyList<MGMove> moves,
+                                           int visitsPerPly, int maxPlies)
+  {
+    int maxBatch = Math.Min(MAX_VISITS_PER_CALL, iterator.Manager.ParamsSearch.Execution.MaxBatchSize);
+    int rootNBefore = iterator.Engine.SearchRootNode.N;
+    List<ProbeSpec> specs = new();
+    int pending = 0;
+    int plies = 0;
+
+    GNode cursor = anchor;
+    int numPlies = Math.Min(moves.Count, maxPlies);
+    for (int ply = 0; ply < numPlies; ply++)
+    {
+      if (cursor.IsNull || !cursor.IsEvaluated || cursor.Terminal.IsTerminal()
+       || cursor.IsPendingPolicyCopy || cursor.NumPolicyMoves == 0)
+      {
+        break;
+      }
+      MGPosition cursorPos = cursor.CalcPosition();
+      int childIndex = ProbeGraftScheduler.ResolveMoveToChildIndex(cursor, in cursorPos, moves[ply]);
+      if (childIndex < 0 || childIndex >= cursor.NumEdgesExpanded)
+      {
+        break;   // not expanded yet: only the sequential pass creates new edges
+      }
+      GEdge edge = cursor.ChildEdgeAtIndex(childIndex);
+      if (edge.Type == GEdgeStruct.EdgeType.Uninitialized)
+      {
+        break;
+      }
+      if (pending + visitsPerPly > maxBatch && specs.Count > 0)
+      {
+        iterator.RunProbeSpecs(specs, null, commitInsteadOfDrop: true);
+        specs.Clear();
+        pending = 0;
+      }
+      specs.Add(new ProbeSpec(cursor, childIndex, Math.Min(visitsPerPly, maxBatch)));
+      pending += Math.Min(visitsPerPly, maxBatch);
+      plies++;
+      if (edge.Type != GEdgeStruct.EdgeType.ChildEdge)
+      {
+        break;   // terminal edge
+      }
+      GNode child = edge.ChildNode;
+      if (child.IsNull || !child.IsEvaluated || child.N == 0)
+      {
+        break;
+      }
+      cursor = child;
+    }
+    if (specs.Count > 0)
+    {
+      iterator.RunProbeSpecs(specs, null, commitInsteadOfDrop: true);
+    }
+
+    int growth = iterator.Engine.SearchRootNode.N - rootNBefore;
+    return new Outcome(growth, plies, growth, null);
+  }
+
+
+  /// <summary>
   /// Flags every edge on the tree-parent chain from the node up to the search root as stale,
   /// so that a StaleDrain post-backup pass refreshes the cached child values along the spine
   /// (only meaningful when ParamsSearch.PostBackupQMode == StaleDrain).

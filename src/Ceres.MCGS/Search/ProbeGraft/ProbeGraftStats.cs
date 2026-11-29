@@ -141,6 +141,12 @@ public sealed class ProbeGraftStats
   /// NumAdvocateRootProbes / NumAdvocateFavProbes count completed ITERATIONS.</summary>
   public long NumAdvocateSlotRuns;
   public long AdvocateRootDepthSum;
+
+  /// <summary>Latest completed iteration of the continuous root Dissenter search in this search
+  /// (diagnostics: what the alpha-beta search itself would play). Not accumulated across searches.</summary>
+  public string AdvocateRootLastMove;
+  public int AdvocateRootLastScoreCp;
+  public int AdvocateRootLastDepth;
   public long AdvocateFavDepthSum;
 
   /// <summary>AB stamps (ProbeStampMode): flags, confirms submitted / rejected, stamps applied / cleared, ancestors moved by recomputes, root top-Q changes.</summary>
@@ -703,6 +709,7 @@ public sealed class ProbeGraftStats
     NumAdvocateSoloWindows = 0; NumAdvocateSoloDeferred = 0; AdvocateSoloHeldMs = 0;
     NumAdvocateRootProbes = 0; NumAdvocateFavProbes = 0; NumAdvocateRefutationAlarms = 0;
     NumAdvocateSlotRuns = 0; AdvocateRootDepthSum = 0; AdvocateFavDepthSum = 0;
+    AdvocateRootLastMove = null; AdvocateRootLastScoreCp = 0; AdvocateRootLastDepth = 0;
     NumStampFlags = 0; NumStampConfirmsSubmitted = 0; NumStampConfirmsRejected = 0; NumStamps = 0; NumStampsCleared = 0;
     NumStampsStaleN = 0; NumStampsWeightedOut = 0; NumStampAncestorsMoved = 0; NumStampRootTopChanges = 0; TimeStampRecomputeMs = 0;
     NumGateDrains = 0; NumGateDrainsSkippedBusy = 0; NumGateDrainsBudgetBound = 0; MaxGateDrainMs = 0;

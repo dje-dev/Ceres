@@ -436,6 +436,17 @@ public sealed class ProbeGraftCoordinator : IDisposable
             Stats.NumAdvocateFavAbandoned++;
           }
         }
+        if (Params.AdvocateTraceLogIntervalSeconds > 0 && Params.AdvocateTraceAlwaysVisits > 0 && Manager.Engine != null)
+        {
+          // Occasional process-wide summary line of the trace mode.
+          ushort traceFinalRaw = TopNRootMoveRaw(Manager.Engine);
+          ProbeResult proberLast = advRootLatest;
+          ProbeGraftTraceLog.Report(Params.AdvocateTraceLogIntervalSeconds, advTraceAlwaysCount, advTraceVisitsUsed,
+                                    Manager.NumEvalsThisSearch, proberLast != null, proberLast?.Depth ?? 0,
+                                    proberLast != null && RootMoveRaw(Manager.Engine, proberLast.BestMove) == traceFinalRaw,
+                                    advTraceAlwaysRootMoves.Contains(traceFinalRaw),
+                                    Stats.AdvocateSoloHeldMs, (DateTime.Now - Manager.StartTimeThisSearch).TotalMilliseconds);
+        }
         // The attention snapshot must not outlive this coordinator: node indices survive only
         // until the next graph rewrite, and the next search's advocate re-establishes quickly.
         Manager.Engine?.Graph?.SetAttentionEntries(null);
@@ -1538,6 +1549,13 @@ public sealed class ProbeGraftCoordinator : IDisposable
 
   bool AdvocateDualActive => Params.AdvocateDualProbes && !advDualUnsupported;
 
+  // "Trace every new line" state (AdvocateTraceAlwaysVisits; continuous form only).
+  ProbeResult advTraceAlwaysLastSeen;
+  ProbeResult advTraceAlwaysPending;
+  int advTraceAlwaysCount;
+  readonly HashSet<ulong> advTraceAlwaysSignatures = new();
+  readonly HashSet<ushort> advTraceAlwaysRootMoves = new();   // root moves whose lines were traced this search
+
   // Continuous dual probes (Params.AdvocateContinuousProbes; SWARM doc XI.11): open-ended searches
   // with per-iteration interim reports. The root slot runs for the whole move (advRootDone when it
   // ended by itself: mate / max depth); the favourite slot is cancelled (its own token) and restarted
@@ -1673,7 +1691,7 @@ public sealed class ProbeGraftCoordinator : IDisposable
       ApplyAdvocateVerdict(iterator, token, verdict);   // gate + bookkeeping; may queue an engagement
     }
 
-    if (AdvocateContinuousActive)
+    if (AdvocateContinuousActive && !Params.AdvocateTraceOnly)
     {
       EvaluateContinuousVerdict(iterator);   // matched-depth verdict from the score-by-depth histories
     }
@@ -1689,7 +1707,12 @@ public sealed class ProbeGraftCoordinator : IDisposable
       ActOnAdvocateEngagement(iterator, engagement);
     }
 
-    if (!advCampActive && advPendingEngagement == null)
+    if (Params.AdvocateTraceAlwaysVisits > 0 && AdvocateContinuousActive)
+    {
+      PumpAdvocateTraceAlways(iterator);
+    }
+
+    if (!advCampActive && advPendingEngagement == null && advTraceAlwaysPending == null)
     {
       ReleaseAdvocateSolo();   // no directed work outstanding: let the peer iterator resume
     }
@@ -1705,12 +1728,16 @@ public sealed class ProbeGraftCoordinator : IDisposable
         {
           SubmitContinuousProbe(engine, favRawNow, AdvocateSlot.Root);
         }
-        if (advFavInFlight && advFavTargetRaw != favRawNow && !advFavCancelRequested)
+        if (Params.AdvocateTraceOnly)
+        {
+          // trace-only: the favourite-monitor search is not needed
+        }
+        else if (advFavInFlight && advFavTargetRaw != favRawNow && !advFavCancelRequested)
         {
           advFavCts?.Cancel();
           advFavCancelRequested = true;
         }
-        if (!advFavInFlight)
+        if (!advFavInFlight && !Params.AdvocateTraceOnly)
         {
           SubmitContinuousProbe(engine, favRawNow, AdvocateSlot.Fav);
         }
@@ -1744,6 +1771,80 @@ public sealed class ProbeGraftCoordinator : IDisposable
       }
     }
   }
+
+
+  /// <summary>
+  /// "Trace every new line": every new principal variation of the continuous root
+  /// Dissenter search whose first move is not the search favourite is offered to the search as
+  /// a line to look at (AdvocateTraceAlwaysVisits visits per ply through the stock
+  /// select/evaluate/backup pipeline), with no margin gate. No alpha-beta value is used.
+  /// </summary>
+  void PumpAdvocateTraceAlways(MCGSIterator iterator)
+  {
+    MCGSEngine engine = iterator.Engine;
+    ProbeResult latest = advRootLatest;
+    if (latest != null && !ReferenceEquals(latest, advTraceAlwaysLastSeen))
+    {
+      advTraceAlwaysLastSeen = latest;
+      if (latest.Depth >= Params.AdvocateTraceAlwaysMinDepth
+       && latest.PV != null && latest.PV.Count >= 2
+       && advTraceAlwaysCount < Params.AdvocateTraceAlwaysMaxPerMove)
+      {
+        ushort pvRaw = RootMoveRaw(engine, latest.BestMove);
+        if (pvRaw != ushort.MaxValue && pvRaw != TopNRootMoveRaw(engine))
+        {
+          // Signature of the line (the plies that would be traced): a line is traced once.
+          ulong signature = 1469598103934665603UL;
+          int numSigPlies = Math.Min(latest.PV.Count, Params.AdvocateTraceAlwaysPlies);
+          for (int i = 0; i < numSigPlies; i++)
+          {
+            signature = (signature ^ (ulong)(uint)latest.PV[i].GetHashCode()) * 1099511628211UL;
+          }
+          if (advTraceAlwaysSignatures.Add(signature))
+          {
+            advTraceAlwaysPending = latest;   // newest line wins (an older untraced one is dropped)
+          }
+        }
+      }
+    }
+
+    if (advTraceAlwaysPending != null && !advCampActive && AdvocateSoloReady(iterator))
+    {
+      ProbeResult line = advTraceAlwaysPending;
+      advTraceAlwaysPending = null;
+      int budget = AdvocateTraceBudget(engine) - advTraceVisitsUsed;
+      if (budget > 0)
+      {
+        DirectedVisits.Outcome outcome = DirectedVisits.ApplyLine(iterator, engine.SearchRootNode, line.PV,
+                                                                  Params.AdvocateTraceAlwaysVisits,
+                                                                  Params.AdvocateTraceAlwaysPlies);
+        for (int pass = 1; pass < Params.AdvocateTraceAlwaysPasses && outcome.VisitsApplied > 0; pass++)
+        {
+          DirectedVisits.Outcome more = Params.AdvocateTraceAlwaysBatchPasses
+            ? DirectedVisits.ApplyLineBatched(iterator, engine.SearchRootNode, line.PV,
+                                              Params.AdvocateTraceAlwaysVisits, Params.AdvocateTraceAlwaysPlies)
+            : DirectedVisits.ApplyLine(iterator, engine.SearchRootNode, line.PV,
+                                       Params.AdvocateTraceAlwaysVisits, Params.AdvocateTraceAlwaysPlies);
+          outcome = more with { VisitsApplied = outcome.VisitsApplied + more.VisitsApplied };
+          if (more.VisitsApplied == 0)
+          {
+            break;
+          }
+        }
+        advTraceVisitsUsed += outcome.VisitsApplied;
+        Stats.NumAdvocateTraceVisits += outcome.VisitsApplied;
+        advTraceAlwaysCount++;
+        advTraceAlwaysRootMoves.Add(RootMoveRaw(engine, line.BestMove));
+        if (Params.VerboseEventLogging)
+        {
+          Console.WriteLine($"[ProbeGraft] trace-always #{advTraceAlwaysCount}: depth {line.Depth} {line.BestScoreCp}cp "
+                          + $"{line.BestMove.MoveStr(MGMoveNotationStyle.Coordinates)} plies={outcome.PliesApplied} visits={outcome.VisitsApplied} rootN={engine.SearchRootNode.N}"
+                          + (outcome.Abort == null ? "" : $" abort={outcome.Abort}"));
+        }
+      }
+    }
+  }
+
 
 
   /// <summary>Submits one Dissenter probe of the search root: Single = DominantMove = current favourite
@@ -1905,6 +2006,9 @@ public sealed class ProbeGraftCoordinator : IDisposable
     {
       advRootLatest = result;
       advRootLatestSeq = token.Seq;
+      Stats.AdvocateRootLastMove = result.BestMove.MoveStr(MGMoveNotationStyle.Coordinates);
+      Stats.AdvocateRootLastScoreCp = result.BestScoreCp;
+      Stats.AdvocateRootLastDepth = result.Depth;
       advRootHist[result.Depth] = (result.BestScoreCp, RootMoveRaw(engine, result.BestMove));
       if (result.Depth > advRootMaxDepth)
       {
