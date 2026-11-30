@@ -211,6 +211,19 @@ namespace Ceres.Base.OperatingSystem
 
     public void Dispose()
     {
+      // Hand the committed pages back in modest slices before unmapping. A single munmap of a
+      // multi-gigabyte region holds the address-space lock for seconds, during which every other thread
+      // which needs to grow a mapping waits; that matters now that a discarded graph is released on a
+      // background thread while the next search is already running. Each slice holds the lock only briefly,
+      // and the final munmap of the (now empty) region is quick.
+      const long RELEASE_SLICE_BYTES = 256L * 1024 * 1024;
+      long committed = Volatile.Read(ref numBytesAllocated);
+      for (long offset = 0; offset < committed; offset += RELEASE_SLICE_BYTES)
+      {
+        long length = System.Math.Min(RELEASE_SLICE_BYTES, committed - offset);
+        LinuxAPI.madvise((byte*)rawMemoryPointer + offset, length, LinuxAPI.MADV_DONTNEED);
+      }
+
       int resultCode = LinuxAPI.munmap(rawMemoryPointer, NumBytesReserved);
       if (resultCode != 0)
       {
@@ -236,8 +249,11 @@ namespace Ceres.Base.OperatingSystem
       if (numBytesNeeded < numBytesAllocated)
       {
         long freeBlocksStart = ((IntPtr)rawMemoryPointer).ToInt64() + numBytesNeeded;
-        long itemsFree = NumItemsAllocated - numItems;
-        long bytesFree = itemsFree * sizeof(T);
+        long bytesFree = numBytesAllocated - numBytesNeeded;
+
+        // Give the pages back. mprotect(PROT_NONE) alone only makes them inaccessible: they stay
+        // resident (and would reappear with their old contents if the range were committed again).
+        LinuxAPI.madvise((void*)freeBlocksStart, bytesFree, LinuxAPI.MADV_DONTNEED);
 
         int resultCode = LinuxAPI.mprotect((void*)freeBlocksStart, bytesFree, LinuxAPI.PROT_NONE);
         if (resultCode != 0)

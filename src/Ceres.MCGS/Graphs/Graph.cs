@@ -774,6 +774,51 @@ public unsafe partial class Graph : IDisposable
   /// </summary>
   internal GraphRewriterScratchBuffers RewriterScratchBuffers;
 
+  #region Bookkeeping for GraphReuseManager (how much of this graph is still live)
+
+  /// <summary>
+  /// Upper bound on the number of nodes reachable from the search root as of the last reuse decision.
+  /// A new search root is a descendant of the previous one, so the set reachable from it can only
+  /// be the previously reachable set plus nodes added since; the bound is therefore carried forward
+  /// by adding the nodes each search creates, and is reset to the exact count by an extraction.
+  /// </summary>
+  internal int ReuseLiveUpperBound;
+
+  /// <summary>
+  /// Number of nodes known to be reachable from the search root (0 if unknown). Set when a
+  /// reachability count stops early at its threshold; cleared when an irreversible move is played,
+  /// since only then can the reachable set shrink materially.
+  /// </summary>
+  internal int ReuseLiveLowerBound;
+
+  /// <summary>
+  /// Number of nodes in the graph at the last reuse decision.
+  /// </summary>
+  internal int ReuseNodesAtLastDecision;
+
+  /// <summary>
+  /// Number of plies from graph root to search root at the last reuse decision.
+  /// </summary>
+  internal int ReusePathLengthAtLastDecision;
+
+  /// <summary>
+  /// Nodes recently added per search (the largest of the last few searches, decaying), which is
+  /// what "room for N more moves" is measured in.
+  /// </summary>
+  internal int ReuseRecentNodesPerSearch;
+
+  /// <summary>
+  /// Resident memory of the process at the last reuse decision (0 if not measured), and the growth
+  /// recently observed between consecutive decisions on this graph, expressed in nodes (largest of the
+  /// last few, decaying). The memory budget is shared by everything in the process (for example the
+  /// graph of a second engine playing in the same process), so this, and not merely this graph's own
+  /// growth, is what determines how many moves of room remain.
+  /// </summary>
+  internal long ReuseUsedBytesAtLastDecision;
+  internal int ReuseRecentMemoryGrowthNodes;
+
+  #endregion
+
   private bool disposedValue;
 
   void InitializeNodeForPos(GNode node,

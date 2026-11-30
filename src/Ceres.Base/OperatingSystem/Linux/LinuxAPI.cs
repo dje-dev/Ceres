@@ -51,6 +51,12 @@ namespace Ceres.Base.OperatingSystem.Linux
     /// </summary>
     public const int MADV_HUGEPAGE = 14;
 
+    /// <summary>
+    /// madvise advice releasing the pages of a (private anonymous) range back to the kernel:
+    /// they stop counting as resident immediately and read as zeros if touched again.
+    /// </summary>
+    public const int MADV_DONTNEED = 4;
+
     public const int MREMAP_MAYMOVE = 1;
     public const int MREMAP_FIXED = 2;
 

@@ -39,6 +39,23 @@ using Ceres.MCGS.Graphs.GParents;
 namespace Ceres.MCGS.Graphs.GraphStores;
 
 /// <summary>
+/// STATUS (Nov 2026): THE IN-PLACE REWRITE ENTRY POINTS (MakeChildNewRoot, MakeChildNewRootSelective)
+/// ARE NOT USED BY THE ENGINE. Graph compaction is done by GraphExtractor (copy into a fresh graph),
+/// which calls only the shared tail of this class (FinalizeAfterCopy: parent rebuild, root setup,
+/// dictionary rebuild). The in-place code is retained, unused, for these reasons:
+///   - measured on 25M node graphs it is 3-4x slower than the extractor (its enumeration and
+///     compaction phases are single-threaded), and it destroys the original graph as it goes,
+///     so nothing can be fallen back to if it fails part way;
+///   - its one advantage, needing no second copy of the graph in memory, matters only when the live
+///     part of the graph alone approaches half the memory budget, where an in-place pass would take
+///     far longer than a move anyway (the policy abandons the graph in that case);
+///   - in PositionAndHistory mode it currently fails a Debug assertion in Phase 0 (a deferred policy
+///     is materialized without the node lock being held);
+///   - MakeChildNewRootSelective is the only existing code which prunes part of the REACHABLE graph
+///     (and the only place Phase 5a, the N/Q/D renormalization, is still required), so it is the
+///     starting point should bounded extraction ever be wanted.
+/// See GraphReuseManager.DecideAction for the policy.
+///
 /// Compacts a Graph in-place after the root moves deeper (our move + opponent's move).
 /// Removes nodes unreachable from the new root, rebuilds parent store and dictionaries.
 /// Must be called between searches (no concurrent search activity).
@@ -262,6 +279,7 @@ public static unsafe class GraphRewriter
   /// <summary>
   /// Compacts the graph so that newRootIndex becomes the new graph root at index 1.
   /// All unreachable nodes are removed and all stores are compacted in-place.
+  /// NOT USED BY THE ENGINE (see the class summary); called only by the REUSEBENCH harness.
   /// </summary>
   public static RewriteResult MakeChildNewRoot(Graph graph, NodeIndex newRootIndex,
                                                 PositionWithHistory newPriorMoves,
@@ -291,6 +309,7 @@ public static unsafe class GraphRewriter
                                                        maxRetentionFraction, minSampledReachabilityFraction,
                                                        maxSampledReachabilityFraction, memBefore, sw);
     graph.Store.IsRewriting = false;
+    ReleaseScratchBuffers(graph);
     return rewriteStats;
   }
 
@@ -325,6 +344,7 @@ public static unsafe class GraphRewriter
     RewriteResult result = MakeChildNewRootSelectiveCore(graph, newRootIndex, newPriorMoves,
                                                           targetRetentionFraction, memBefore, sw);
     graph.Store.IsRewriting = false;
+    ReleaseScratchBuffers(graph);
     return result;
   }
 
@@ -738,7 +758,7 @@ public static unsafe class GraphRewriter
 
     // Phase 5a: Recalculate node N values using pre-accumulated incoming N.
     // Uses sequential scan instead of BFS + parent-store reverse lookups.
-    Phase5aRecalculateNodeN(graph, numReachable, scratch.GeneralAPtr);
+    // (No Phase 5a here either: a full rewrite drops no children of retained nodes.)
 
     // Validate Q consistency: recompute Q from edges and check for out-of-range values.
     if (VALIDATE_INLINE)
@@ -825,6 +845,37 @@ public static unsafe class GraphRewriter
   internal record Phase5aTimings(double Scale, double Fixup, double QD, int FixupPasses);
 
 
+  /// <summary>
+  /// Frees the rewriter's scratch buffers once a rewrite or extraction has finished.
+  /// They are sized by the number of retained nodes (about 100 bytes each) and were previously kept
+  /// until the graph itself was disposed, i.e. for as long as the compacted graph remained in use.
+  /// The next rewrite simply allocates them again (a few malloc calls).
+  /// </summary>
+  static void ReleaseScratchBuffers(Graph graph)
+  {
+    graph.RewriterScratchBuffers?.Dispose();
+    graph.RewriterScratchBuffers = null;
+  }
+
+  // WHY PHASE 5a IS NOT RUN WHEN THE COMPLETE REACHABLE SUBGRAPH IS RETAINED
+  // (graph extraction via FinalizeAfterCopy, and the unused full in-place rewrite).
+  //
+  // Phase 5a sets each node's N to the visits arriving through its RETAINED parents, rescales the node's
+  // outgoing edge visits to match (each expanded edge keeping at least one) and recomputes Q and D from the
+  // rescaled edges. When every child of every retained node is itself retained none of that is required:
+  // N = 1 + sum(edge N) already holds for every node, and the copied statistics are exactly those which the
+  // search would use if the graph were simply reused in place (which is what happens on every move where
+  // no extraction is done).
+  // Measured on 25M node graphs (Nov 2026), running it changed Q on about a quarter of the retained nodes
+  // and removed up to 10% of the visit mass; a heavily visited transposition node which was reachable only
+  // via a lightly visited parent was cut from 33,878 visits with Q +0.221 to 35 visits with Q -0.541.
+  // Without it N, Q and D of every node are identical to the original graph (in both path modes), and
+  // extraction takes about a third less time.
+  //
+  // Phase 5a (Phase5aRecalculateNodeN) REMAINS REQUIRED, and is still run, by selective rewrites
+  // (MakeChildNewRootSelective), which drop children of retained nodes.
+
+
   internal static FinalizePhaseTimings FinalizeAfterCopy(Graph graph, int numReachable, PositionWithHistory newPriorMoves)
   {
     // Lazily create and size the scratch buffers on THIS (new) graph.
@@ -845,8 +896,9 @@ public static unsafe class GraphRewriter
     Phase5RebuildParentStore(graph, numReachable, scratch);
     double t1 = sw.Elapsed.TotalSeconds;
 
-    // Phase 5a: Recalculate node N (from incoming edge N) and Q/D (bottom-up from edges).
-    Phase5aRecalculateNodeN(graph, numReachable, scratch.GeneralAPtr, out Phase5aTimings p5a);
+    // (No Phase 5a: the complete reachable subgraph was copied, so N/Q/D stay exactly as they were
+    //  in the original graph. See 'WHY PHASE 5a IS NOT RUN' above.)
+    Phase5aTimings p5a = new(0, 0, 0, 0);
     double t2 = sw.Elapsed.TotalSeconds;
 
     // Phase 5b: Set root flags / cached pointers / history.
@@ -866,6 +918,7 @@ public static unsafe class GraphRewriter
     double t6 = sw.Elapsed.TotalSeconds;
 
     graph.Store.IsRewriting = false;
+    ReleaseScratchBuffers(graph);
 
     // Phase 5 timing includes the (small) scratch EnsureCapacity zeroing performed above.
     // Phase 5a is broken out into scale / fixup / Q-D sub-timings (plus fixup pass count).
@@ -1750,53 +1803,6 @@ public static unsafe class GraphRewriter
 
 
   /// <summary>
-  /// Toggle between single-pass BFS (creates parent edges during traversal) and
-  /// three-pass approach (BFS discovery, then graph parents, then non-graph parents).
-  /// 
-  /// Performance considerations for large graphs (e.g., 20M nodes):
-  /// 
-  /// SINGLE_PASS_BFS (true):
-  ///   - Single BFS traversal with deferred list for non-graph edges
-  ///   - Memory: bool[N] (1 byte/node) + List of deferred edges (8 bytes each)
-  ///   - Access pattern: BFS order is inherently cache-unfriendly for large graphs
-  ///     because child nodes are scattered in memory. However, we touch each node
-  ///     exactly once during discovery.
-  ///   - The deferred list iteration at the end is sequential and cache-friendly.
-  ///   - Pro: Eliminates one full graph traversal.
-  ///   - Con: List allocation/growth for deferred edges; final foreach has random
-  ///     memory access pattern when calling CreateParentEdge.
-  /// 
-  /// THREE_PASS (false):
-  ///   - Pass 1 (BFS): Discover graph parents, store in int[N] array
-  ///   - Pass 2: Sequential scan creating graph-parent edges
-  ///   - Pass 3: Sequential scan creating non-graph parent edges
-  ///   - Memory: int[N] (4 bytes/node) + BFS queue
-  ///   - Access pattern: Passes 2 and 3 are sequential index scans (cache-friendly
-  ///     for the index iteration itself), but each node's edge data is still
-  ///     scattered in memory.
-  ///   
-  /// For 20M nodes at ~100ns DRAM latency:
-  ///   - Both approaches are dominated by random memory access to edge structures.
-  ///   - The BFS queue in both cases causes random access as nodes are visited.
-  ///   - The three-pass approach has slightly more predictable memory access in
-  ///     passes 2-3 (sequential index iteration), but the edge/header lookups
-  ///     inside each iteration are still random.
-  ///   - Single-pass saves one complete traversal (~20M node visits) but adds
-  ///     list overhead for transposition edges.
-  ///   
-  /// Expected: Single-pass is likely ~10-20% faster on large graphs because:
-  ///   1. One fewer complete graph traversal (saves ~20M random accesses)
-  ///   2. Deferred list is typically small (transposition edges are a fraction of total)
-  ///   3. Modern CPUs handle list growth efficiently with geometric allocation
-  /// 
-  /// The three-pass approach may be preferable if:
-  ///   - Transposition rate is very high (>30% of edges are non-graph)
-  ///   - Memory pressure is critical (int[] vs bool[] + List)
-  ///   - Debugging/profiling benefits from separated phases
-  /// </summary>
-  const bool SINGLE_PASS_BFS = true;
-
-  /// <summary>
   /// Phase 5: Rebuild parent store from scratch by walking all retained node edges.
   /// Uses BFS to discover graph parents first, ensuring position 0 in each node's parent list
   /// is always a BFS-graph parent (guaranteed cycle-free path to root).
@@ -1830,14 +1836,7 @@ public static unsafe class GraphRewriter
     }
 
     int* incomingNPtr = scratch.GeneralAPtr;
-    if (SINGLE_PASS_BFS)
-    {
-      Phase5RebuildParentStoreSinglePass(graph, parentsStore, numTotalRetained, incomingNPtr, scratch);
-    }
-    else
-    {
-      Phase5RebuildParentStoreThreePass(graph, parentsStore, numTotalRetained, incomingNPtr, scratch);
-    }
+    Phase5RebuildParentStoreSinglePass(graph, parentsStore, numTotalRetained, incomingNPtr, scratch);
 
 #if DEBUG
     // Verify graph-parent invariant: following position-0 parents from every node reaches root.
@@ -1931,130 +1930,6 @@ public static unsafe class GraphRewriter
     foreach ((int parentIdx, int childIdx) in deferredEdges)
     {
       parentsStore.CreateParentEdge(new NodeIndex(parentIdx), new NodeIndex(childIdx));
-    }
-  }
-
-
-  /// <summary>
-  /// Three-pass implementation: 
-  ///   1. BFS to discover graph parents (stored in auxiliary array)
-  ///   2. Sequential pass to create graph-parent edges (position 0)
-  ///   3. Sequential pass to create non-graph parent edges
-  /// </summary>
-  static void Phase5RebuildParentStoreThreePass(Graph graph, GParentsStore parentsStore, int numTotalRetained,
-                                                 int* incomingN, GraphRewriterScratchBuffers scratch)
-  {
-    // --- BFS to discover graph parents ---
-    // This ensures that each node's first parent (position 0) lies on a cycle-free path to the root.
-    // Reuse Visited buffer (already zeroed) for bfsGraphParent: 0 = no graph parent.
-    Span<int> bfsGraphParent = numTotalRetained <= 1024
-      ? stackalloc int[numTotalRetained]
-      : scratch.Visited(numTotalRetained);
-    if (numTotalRetained > 1024)
-    {
-      // Visited was already zeroed by EnsureCapacity, no extra clear needed.
-    }
-    else
-    {
-      bfsGraphParent.Clear();
-    }
-
-    Queue<int> bfsQueue = new(numTotalRetained / 2);
-    bfsQueue.Enqueue(GraphStore.ROOT_NODE_INDEX);
-
-    while (bfsQueue.Count > 0)
-    {
-      int parentIdx = bfsQueue.Dequeue();
-      ref GNodeStruct parentNode = ref graph.NodesBufferOS[parentIdx];
-      int numExpanded = parentNode.NumEdgesExpanded;
-      if (numExpanded == 0
-       || parentNode.edgeHeaderBlockIndexOrDeferredNode.IsNull
-       || parentNode.edgeHeaderBlockIndexOrDeferredNode.IsNodeIndex)
-      {
-        continue;
-      }
-
-      int headerBlockIdx = parentNode.edgeHeaderBlockIndexOrDeferredNode.BlockIndexIntoEdgeHeaderStore;
-      Span<GEdgeHeaderStruct> headers = graph.EdgeHeadersStore.SpanAtBlockIndex(
-        headerBlockIdx, (int)parentNode.NumPolicyMoves);
-
-      int lastEdgeBlock = -1;
-      Span<GEdgeStruct> cachedEdgeSpan = default;
-      for (int i = 0; i < numExpanded; i++)
-      {
-        if (!headers[i].IsExpanded) continue;
-        int edgeBlock = headers[i].EdgeStoreBlockIndex;
-        if (edgeBlock != lastEdgeBlock)
-        {
-          cachedEdgeSpan = graph.EdgesStore.SpanAtBlockIndex(edgeBlock);
-          lastEdgeBlock = edgeBlock;
-        }
-        int offsetInBlock = i % GEdgeStore.NUM_EDGES_PER_BLOCK;
-        ref GEdgeStruct edge = ref cachedEdgeSpan[offsetInBlock];
-
-        if (edge.Type == GEdgeStruct.EdgeType.ChildEdge && !edge.ChildNodeIndex.IsNull)
-        {
-          int childIdx = edge.ChildNodeIndex.Index;
-          incomingN[childIdx] += edge.N;
-          if (bfsGraphParent[childIdx] == 0 && childIdx != GraphStore.ROOT_NODE_INDEX)
-          {
-            bfsGraphParent[childIdx] = parentIdx;
-            bfsQueue.Enqueue(childIdx);
-          }
-        }
-      }
-    }
-
-    // --- Pass 1: create graph-parent edges (position 0 for each node) ---
-    // This establishes the graph-parent invariant by ensuring the first parent edge created
-    // for each node is the one discovered via BFS (guaranteed cycle-free path to root).
-    for (int childIdx = 2; childIdx < numTotalRetained; childIdx++)  // skip null(0) and root(1)
-    {
-      int graphParent = bfsGraphParent[childIdx];
-      Debug.Assert(graphParent > 0, $"Node {childIdx} has no BFS graph parent");
-      parentsStore.CreateParentEdge(new NodeIndex(graphParent), new NodeIndex(childIdx));
-    }
-
-    // --- Pass 2: create remaining (non-graph) parent edges ---
-    // These are transposition parents that provide alternative paths but are not on the graph.
-    for (int parentIdx = 1; parentIdx < numTotalRetained; parentIdx++)
-    {
-      ref GNodeStruct parentNode = ref graph.NodesBufferOS[parentIdx];
-      int numExpanded = parentNode.NumEdgesExpanded;
-      if (numExpanded == 0
-       || parentNode.edgeHeaderBlockIndexOrDeferredNode.IsNull
-       || parentNode.edgeHeaderBlockIndexOrDeferredNode.IsNodeIndex)
-      {
-        continue;
-      }
-
-      int headerBlockIdx = parentNode.edgeHeaderBlockIndexOrDeferredNode.BlockIndexIntoEdgeHeaderStore;
-      Span<GEdgeHeaderStruct> headers = graph.EdgeHeadersStore.SpanAtBlockIndex(
-        headerBlockIdx, (int)parentNode.NumPolicyMoves);
-
-      int lastEdgeBlock3 = -1;
-      Span<GEdgeStruct> cachedEdgeSpan3 = default;
-      for (int i = 0; i < numExpanded; i++)
-      {
-        if (!headers[i].IsExpanded) continue;
-        int edgeBlock = headers[i].EdgeStoreBlockIndex;
-        if (edgeBlock != lastEdgeBlock3)
-        {
-          cachedEdgeSpan3 = graph.EdgesStore.SpanAtBlockIndex(edgeBlock);
-          lastEdgeBlock3 = edgeBlock;
-        }
-        int offsetInBlock = i % GEdgeStore.NUM_EDGES_PER_BLOCK;
-        ref GEdgeStruct edge = ref cachedEdgeSpan3[offsetInBlock];
-
-        if (edge.Type == GEdgeStruct.EdgeType.ChildEdge && !edge.ChildNodeIndex.IsNull)
-        {
-          int childIdx = edge.ChildNodeIndex.Index;
-          if (parentIdx != bfsGraphParent[childIdx])  // skip graph parent (already created in Pass 1)
-          {
-            parentsStore.CreateParentEdge(new NodeIndex(parentIdx), new NodeIndex(childIdx));
-          }
-        }
-      }
     }
   }
 
@@ -2698,9 +2573,13 @@ public static unsafe class GraphRewriter
           continue;
         }
 
-        // nodeRef.Q is currently QPure (sibling fields are 0 from Phase 5a).
+        // Recompute the sibling contribution against the rebuilt dictionaries, starting from the
+        // node's PURE Q. If Phase 5a ran, the sibling fields are zero and the stored Q already is
+        // the pure value; if it was skipped (the default for a full extraction/rewrite) the stored Q
+        // may still be blended with the node's former siblings, so the blend is first inverted.
+        // (ComputeQPure returns the stored Q unchanged whenever SiblingsQFrac is zero.)
         GNode gnode = new GNode(graph, new NodeIndex(i));
-        gnode.ResetNodeQUsingNewQPure(nodeRef.Q, refreshSiblingContribution: true);
+        gnode.ResetNodeQUsingNewQPure(gnode.ComputeQPure(), refreshSiblingContribution: true);
       }
     }
   }

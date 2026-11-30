@@ -38,7 +38,8 @@ namespace Ceres.MCGS.Search.Coordination;
 ///   - EXTRACT the subgraph still reachable from the search root into a fresh, smaller graph, or
 ///   - ABANDON it and search from scratch.
 ///
-/// The decision follows a simple memory / utilization / time policy (see <see cref="DecideAction"/>).
+/// Reuse is free and loses nothing, so the other actions are taken only to manage memory
+/// (see <see cref="DecideAction"/> for the policy).
 /// </summary>
 public static class GraphReuseManager
 {
@@ -53,29 +54,6 @@ public static class GraphReuseManager
   /// and N is not a measure of graph size or memory.
   /// </summary>
   public const int TRIVIALLY_SMALL_NUM_NODES = 1_000_000;
-
-  /// <summary>
-  /// One-time flag for the warning issued when a store is too small for the upcoming search but is
-  /// already at its maximum permitted size (so promotion cannot help and the search will instead be
-  /// bounded by the node capacity stop).
-  /// </summary>
-  static bool haveWarnedStoreAtMaxCapacity;
-
-  /// <summary>
-  /// Heuristic extraction speed (reachable nodes copied per second) used to estimate extraction cost:
-  /// estimated seconds to extract = reachableNodeCount / EXTRACT_NODES_PER_SEC.
-  /// Calibrated from observed parallel-extraction throughput (~1M nodes/sec).
-  /// </summary>
-  public const double EXTRACT_NODES_PER_SEC = 1_000_000.0;
-
-  /// <summary>
-  /// Under high memory pressure, extraction is only worthwhile if it frees a meaningful fraction of
-  /// the graph. Extract only when the reachable (retained) fraction is at or below this ceiling;
-  /// above it, extraction barely shrinks the graph, so we reuse it (or abandon when memory is
-  /// critical). Without this, a graph that is ~entirely reachable would be "extracted" at ~100%
-  /// retention — paying the full copy cost to free almost nothing.
-  /// </summary>
-  public const double HIGH_MEM_EXTRACT_MAX_RETENTION = 0.50;
 
   #endregion
 
@@ -176,6 +154,37 @@ public static class GraphReuseManager
     => $"[reuse={NumReuse:N0} extract={NumExtract:N0} promote={NumPromote:N0} abandon={NumAbandonTotal:N0}"
      + $"(policy={NumAbandonPolicy:N0},extractFailed={NumAbandonExtractFailed:N0})"
      + $" notContinuable={NumNotContinuable:N0}]";
+
+  #endregion
+
+  #region Benchmark hooks (used by the REUSEBENCH harness)
+
+  /// <summary>
+  /// Benchmarking aid: when non-null, bypasses the policy in DecideAction (except for the
+  /// mandatory store-capacity promotion). 0 = always reuse, 1 = always extract, 2 = always abandon.
+  /// </summary>
+  public static int? BenchForcedAction = System.Environment.GetEnvironmentVariable("CERES_REUSE_FORCE") switch
+  {
+    "reuse" => 0,
+    "extract" => 1,
+    "abandon" => 2,
+    _ => null
+  };
+
+  /// <summary>
+  /// Benchmarking aid: timing/outcome of the most recent PrepareGraphToUse call.
+  /// </summary>
+  public record BenchPrepareStats(string Action, string Reason, double DecideSeconds, double BFSSeconds,
+                                  int ReachableNodes, int NodesBefore, int NodesAfter,
+                                  double ExtractCopySeconds, double ExtractFinalizeSeconds,
+                                  double DisposeOldSeconds, double TotalSeconds,
+                                  double MemoryUsedFraction, long MemoryUsedBytes,
+                                  GraphExtractor.ExtractResult Extract);
+
+  public static BenchPrepareStats BenchLastPrepare;
+
+  [ThreadStatic] static double benchLastMemFraction;
+  [ThreadStatic] static long benchLastMemBytes;
 
   #endregion
 
@@ -289,17 +298,26 @@ public static class GraphReuseManager
   {
     if (graph == null)
     {
+      BenchLastPrepare = null;
       return null;
     }
 
-    ReuseDecision decision = DecideAction(graph, searchRootNodeInfo, paramsSearch, searchLimit,
+    Stopwatch swBench = Stopwatch.StartNew();
+    int benchNodesBefore = graph.Store.NodesStore.NumUsedNodes;
+    benchLastMemFraction = double.NaN;
+    benchLastMemBytes = 0;
+    ReuseDecision decision = DecideAction(graph, searchRootNodeInfo, searchRootPathFromGraphRoot, paramsSearch, searchLimit,
                                           minStoreNodesNeeded, promoteTargetMaxNodes);
+    double benchDecideSeconds = swBench.Elapsed.TotalSeconds;
     string reason = decision.Reason;
 
     if (decision.Action == GraphReuseAction.Reuse)
     {
       Interlocked.Increment(ref numReuse);
       MaybeLogReachabilityCheck("REUSE", decision, graph);
+      BenchLastPrepare = new BenchPrepareStats("Reuse", reason, benchDecideSeconds, decision.ReachabilityCheckSeconds,
+                                               decision.ReachableNodes, benchNodesBefore, benchNodesBefore, 0, 0, 0,
+                                               swBench.Elapsed.TotalSeconds, benchLastMemFraction, benchLastMemBytes, null);
       return graph;
     }
 
@@ -331,8 +349,26 @@ public static class GraphReuseManager
         // Switch over to the new graph and dispose the old one. Returning a different
         // Graph object is contract-compatible with the caller (it installs whatever is returned);
         // the search root is now the graph root, so clear the path.
-        graph.Dispose();
+        int recentNodesPerSearch = graph.ReuseRecentNodesPerSearch;
+        int recentMemoryGrowthNodes = graph.ReuseRecentMemoryGrowthNodes;
+        Stopwatch swDispose = Stopwatch.StartNew();
+        DisposeGraphNoLongerInUse(graph);
+        double disposeSeconds = swDispose.Elapsed.TotalSeconds;
         searchRootPathFromGraphRoot = null;
+
+        // Every node of the new graph is reachable from its root (which is the search root).
+        ex.NewGraph.ReuseRecentNodesPerSearch = recentNodesPerSearch;
+        ex.NewGraph.ReuseRecentMemoryGrowthNodes = recentMemoryGrowthNodes;
+        ex.NewGraph.ReuseLiveUpperBound = ex.NodesAfter;
+        ex.NewGraph.ReuseLiveLowerBound = ex.NodesAfter;
+        ex.NewGraph.ReuseNodesAtLastDecision = ex.NodesAfter;
+        ex.NewGraph.ReusePathLengthAtLastDecision = 0;
+        NoteExtractionSpeed(ex.NodesAfter, ex.ElapsedSeconds + disposeSeconds);
+        BenchLastPrepare = new BenchPrepareStats(isPromotion ? "Promote" : "Extract", reason, benchDecideSeconds,
+                                                 decision.ReachabilityCheckSeconds, decision.ReachableNodes,
+                                                 benchNodesBefore, ex.NodesAfter, ex.CopySeconds, ex.FinalizeSeconds,
+                                                 disposeSeconds, swBench.Elapsed.TotalSeconds,
+                                                 benchLastMemFraction, benchLastMemBytes, ex);
         return ex.NewGraph;
       }
 
@@ -355,183 +391,450 @@ public static class GraphReuseManager
 
     LogAbandon(graph, searchRootNodeInfo, reason);
     MaybeLogReachabilityCheck("ABANDON", decision, graph);
-    graph.Dispose();
+    Stopwatch swDisposeAbandon = Stopwatch.StartNew();
+    DisposeGraphNoLongerInUse(graph);
+    double disposeAbandonSeconds = swDisposeAbandon.Elapsed.TotalSeconds;
     searchRootPathFromGraphRoot = null;
+    BenchLastPrepare = new BenchPrepareStats(extractionFellThrough ? "AbandonExtractFailed" : "Abandon", reason,
+                                             benchDecideSeconds, decision.ReachabilityCheckSeconds, decision.ReachableNodes,
+                                             benchNodesBefore, 0, 0, 0, disposeAbandonSeconds,
+                                             swBench.Elapsed.TotalSeconds, benchLastMemFraction, benchLastMemBytes, null);
     return null;
   }
 
 
+  #region Policy constants
+
   /// <summary>
-  /// Decides whether to reuse, extract, or abandon a reusable graph, following a simple
-  /// memory / utilization / time policy. Returns the action and, for non-reuse actions, a short
-  /// human-readable explanation (null for reuse).
+  /// Planning figure for resident memory per graph node (native stores plus transposition dictionary).
+  /// Measured Nov 2026: 361-366 bytes in the stores, about 28 in the dictionary, 375-470 all-in.
+  /// </summary>
+  const double BYTES_PER_NODE = 425;
+
+  /// <summary>
+  /// While an extraction runs, the old and the new graph coexist; the new one needs this multiple of
+  /// its node count times BYTES_PER_NODE (temporaries of the copy included).
+  /// </summary>
+  const double COPY_MEMORY_OVERHEAD = 1.10;
+
+  /// <summary>
+  /// Room (in moves of search) which must remain in the node store and in the memory budget.
+  /// With less than this the graph must be compacted now, or else abandoned.
+  /// </summary>
+  const double MOVES_OF_HEADROOM_REQUIRED = 2.0;
+
+  /// <summary>
+  /// How many moves ahead the guarded extraction looks: it is taken once a copy of the live part of
+  /// the graph would no longer fit in memory this many moves from now. Deliberately further ahead than
+  /// MOVES_OF_HEADROOM_REQUIRED: the interval in which a copy still fits but soon will not must be wide
+  /// enough that a decision is certain to fall inside it (otherwise the graph ends up abandoned).
+  /// </summary>
+  const double GUARD_MOVES_LOOKAHEAD = 4.0;
+
+  /// <summary>
+  /// Below this share of the memory budget (and of the node store) nothing is done at all:
+  /// no reachability count, no extraction. Reusing the graph as it stands costs nothing and
+  /// (measured) searches no slower than a compacted one, so compaction is purely memory management.
+  /// </summary>
+  public const double OPPORTUNISTIC_MIN_PRESSURE = 0.50;
+
+  /// <summary>
+  /// Opportunistic extraction: taken when no more than this fraction of the graph is still reachable
+  /// and the extraction is estimated to take no more than this fraction of the time for the move.
+  /// </summary>
+  public const double OPPORTUNISTIC_MAX_LIVE_FRACTION = 0.25;
+  public const double OPPORTUNISTIC_MAX_TIME_FRACTION = 0.10;
+
+  /// <summary>
+  /// Guarded extraction: once a copy of everything still reachable would no longer fit within the memory
+  /// budget two moves from now, extract while it still does, on more generous terms.
+  /// </summary>
+  public const double GUARD_MAX_LIVE_FRACTION = 0.50;
+  public const double GUARD_MAX_TIME_FRACTION = 0.25;
+
+  /// <summary>
+  /// Obligatory extraction (room for fewer than MOVES_OF_HEADROOM_REQUIRED moves): the last terms on which
+  /// extraction is preferred to abandoning the graph.
+  /// </summary>
+  public const double OBLIGATORY_MAX_LIVE_FRACTION = 0.85;
+  public const double OBLIGATORY_MAX_TIME_FRACTION = 0.50;
+
+  /// <summary>
+  /// Graphs smaller than this are never extracted opportunistically (not worth the bother).
+  /// </summary>
+  public const int MIN_NODES_FOR_OPPORTUNISTIC_EXTRACT = 5_000_000;
+
+  /// <summary>
+  /// A count which stopped at its threshold is not repeated until the threshold has grown by this factor
+  /// (or an irreversible move has been played).
+  /// </summary>
+  const double RECOUNT_THRESHOLD_GROWTH = 1.10;
+
+  /// <summary>
+  /// Rate at which a discarded graph's memory is returned to the operating system (measured 12-22 GB/sec).
+  /// </summary>
+  const double DISPOSE_BYTES_PER_SEC = 12e9;
+
+  /// <summary>
+  /// Extraction speed (retained nodes per second, enumeration and disposal included) used to estimate
+  /// the cost of an extraction. Starts at a conservative figure (3.2-5.0M measured on 32 processors with
+  /// the N/Q/D recomputation off) and thereafter tracks what this process actually achieves.
+  /// </summary>
+  static double extractNodesPerSecond = 2_500_000;
+
+  /// <summary>
+  /// If a graph which has been replaced (by an extracted copy) or abandoned is released on a background
+  /// thread instead of before the search starts. Returning its memory to the operating system takes
+  /// 2-5 seconds at 100-200M nodes, which would otherwise come out of the time for the move.
+  /// Nothing refers to the old graph any more at that point. CERES_SYNC_DISPOSE=1 restores the
+  /// synchronous release (for measurement only).
+  /// </summary>
+  static readonly bool DISPOSE_IN_BACKGROUND = System.Environment.GetEnvironmentVariable("CERES_SYNC_DISPOSE") != "1";
+
+  /// <summary>
+  /// Releases a graph which is no longer in use, on a background thread (see DISPOSE_IN_BACKGROUND).
+  /// </summary>
+  static void DisposeGraphNoLongerInUse(Graph graph)
+  {
+    if (!DISPOSE_IN_BACKGROUND)
+    {
+      graph.Dispose();
+      return;
+    }
+
+    Thread thread = new(() =>
+    {
+      try
+      {
+        graph.Dispose();
+      }
+      catch (Exception exc)
+      {
+        ConsoleUtils.WriteLineColored(ConsoleColor.Red, "Background release of graph failed: " + exc.Message);
+      }
+    })
+    { IsBackground = true, Name = "CeresGraphDispose", Priority = ThreadPriority.BelowNormal };
+    thread.Start();
+  }
+
+
+  static void NoteExtractionSpeed(int nodesRetained, double seconds)
+  {
+    if (nodesRetained >= 100_000 && seconds > 0.05)
+    {
+      double observed = Math.Clamp(nodesRetained / seconds, 200_000, 20_000_000);
+      extractNodesPerSecond = 0.5 * extractNodesPerSecond + 0.5 * observed;
+    }
+  }
+
+  #endregion
+
+
+  /// <summary>
+  /// Decides what to do with a reusable graph.
   ///
-  /// Definitions:
-  ///   reachableNodes     = nodes reachable from the search root (exactly what extraction would retain)
-  ///   reachableFraction  = reachableNodes / totalNodes         (how much of the graph actually survives)
-  ///   memoryUsedFraction = process private bytes / configured max memory
-  ///   timeToExtract      = reachableNodes / EXTRACT_NODES_PER_SEC      (estimated seconds)
-  ///   availableTime      = seconds available for the move (MaxValue if the search is not time-based)
+  /// Reusing the graph unchanged is free and loses nothing, and a compacted graph searches no faster
+  /// (measured), so compaction is treated purely as memory management:
   ///
-  /// reachableNodes is the ACTUAL count (a bounded BFS via <see cref="GraphExtractor.EnumerateReachable"/>,
-  /// whose result is reused by extraction so there is only one BFS), not the visit-based
-  /// searchRoot.N / graphRoot.N proxy: in transposition-heavy graphs (especially PositionEquivalence
-  /// mode) most distinct positions remain reachable from the new root via cross-edges even when only a
-  /// small fraction of VISITS flowed through it, so the visit ratio badly under-predicts both retention
-  /// and copy cost.
+  ///   1. Store too small for the search and a larger one is permitted          -> promote (as before).
+  ///   2. Graph trivially small, or memory and node store both less than half used -> reuse; nothing is measured.
+  ///   3. Otherwise, extract if the part of the graph still reachable from the search root is
+  ///        - at most 25% of it and costs at most 10% of the move                         (opportunistic), or
+  ///        - at most 50% / 25% of the move, when a copy would no longer fit four moves from now (guarded), or
+  ///        - at most 85% / 50% of the move, when room for fewer than two more moves remains (obligatory);
+  ///      and only if old and new graph together fit within the memory budget.
+  ///   4. If room for fewer than two moves remains and extraction does not qualify  -> abandon (logged in red).
+  ///   5. Otherwise -> reuse.
   ///
-  /// Policy:
-  ///   - store too small for the upcoming search (minStoreNodesNeeded)      -> promote (copy into a
-  ///         larger store), or reuse + capacity-stop when already at maximum size
-  ///   - trivially small graph (node count &lt; TRIVIALLY_SMALL_NUM_NODES)    -> reuse
-  ///   - memory used &lt; 35%                                               -> reuse
-  ///   - memory used &gt; 70% (high): extract if it frees enough (reachableFraction &le;
-  ///         HIGH_MEM_EXTRACT_MAX_RETENTION) AND fits time (timeToExtract &le; 80% avail);
-  ///         else reuse, unless memory is critical (&gt; 90%) in which case abandon to free it
-  ///   - reachableFraction &lt; 30% and timeToExtract &lt; 25% avail         -> extract
-  ///   - reachableFraction &lt; 10% and timeToExtract &lt; 50% avail         -> extract
-  ///   - otherwise                                                          -> reuse
+  /// How much is still reachable is tracked rather than recounted every move. The search root only ever
+  /// moves to a descendant, so what is reachable from it is at most what was reachable before plus the nodes
+  /// added since; and (measured on complete games) it falls materially below that only when a capture,
+  /// pawn move or change of castling rights has been played. A count is therefore made only when it
+  /// could change the decision: after such a move, or when the threshold has moved. The count stops as soon
+  /// as it exceeds the largest live set that would still be extracted, and its result is reused by the extraction.
   /// </summary>
   private static ReuseDecision DecideAction(
     Graph graph,
     GraphRootToSearchRootNodeInfo searchRootNodeInfo,
+    List<GraphRootToSearchRootNodeInfo> searchRootPathFromGraphRoot,
     ParamsSearch paramsSearch,
     SearchLimit searchLimit,
     long minStoreNodesNeeded,
     int promoteTargetMaxNodes)
   {
-    // Store capacity check FIRST (before the trivially-small / low-memory short-circuits): the
-    // stores are fixed at creation and cannot grow, so if the upcoming search needs more capacity
-    // than the store can ever provide, the graph must be PROMOTED (copied into a larger store,
-    // preserving all reachable evaluations) regardless of how small or memory-cheap it is.
-    // The test is against actual remaining capacity, not the (much larger) size a new graph would
-    // be given, so an increase in search limit does not needlessly copy a graph that still fits.
-    if (minStoreNodesNeeded > 0 && graph.Store.MaxNodes < minStoreNodesNeeded)
+    GNodeStore nodesStore = graph.Store.NodesStore;
+    int totalNodes = nodesStore.NumUsedNodes;
+    bool storeTooSmall = minStoreNodesNeeded > 0 && graph.Store.MaxNodes < minStoreNodesNeeded;
+
+    // 1. A store which can never hold the search is promoted (copied into a larger one) whenever
+    //    a larger one is permitted, however small or cheap the graph is.
+    if (storeTooSmall && promoteTargetMaxNodes > graph.Store.MaxNodes)
     {
-      if (promoteTargetMaxNodes > graph.Store.MaxNodes)
+      Stopwatch swPromote = Stopwatch.StartNew();
+      GraphExtractor.ReachableSet reachablePromote =
+        GraphExtractor.EnumerateReachable(graph, searchRootNodeInfo.ChildNode.Index, int.MaxValue);
+      return new ReuseDecision(GraphReuseAction.Promote,
+        $"store capacity {graph.Store.MaxNodes:N0} nodes < ~{minStoreNodesNeeded:N0} needed; "
+      + $"promoting to {promoteTargetMaxNodes:N0}",
+        swPromote.Elapsed.TotalSeconds, reachablePromote.Count, reachablePromote);
+    }
+
+    // Benchmark override of the policy (REUSEBENCH harness).
+    if (BenchForcedAction is int forcedAction)
+    {
+      if (forcedAction == 2)
       {
-        // Enumerate the full reachable set (un-aborted: the promotion is mandatory, and only
-        // small-tier stores can reach here, so the BFS is cheap). Reused by the copy itself.
-        Stopwatch swPromote = Stopwatch.StartNew();
-        GraphExtractor.ReachableSet reachablePromote =
+        return new ReuseDecision(GraphReuseAction.Abandon, "forced (bench)", 0.0, -1, default);
+      }
+      else if (forcedAction == 1)
+      {
+        Stopwatch swForced = Stopwatch.StartNew();
+        GraphExtractor.ReachableSet reachableForced =
           GraphExtractor.EnumerateReachable(graph, searchRootNodeInfo.ChildNode.Index, int.MaxValue);
-        return new ReuseDecision(GraphReuseAction.Promote,
-          $"store capacity {graph.Store.MaxNodes:N0} nodes < ~{minStoreNodesNeeded:N0} needed; "
-        + $"promoting to {promoteTargetMaxNodes:N0}",
-          swPromote.Elapsed.TotalSeconds, reachablePromote.Count, reachablePromote);
+        return new ReuseDecision(GraphReuseAction.Extract, "forced (bench)",
+                                 swForced.Elapsed.TotalSeconds, reachableForced.Count, reachableForced);
       }
+    }
 
-      // Store already at its maximum permitted size: promotion cannot help. Reuse the graph and let
-      // the graceful capacity stop bound the search (MCGSManager.CalcSearchStopStatus /
-      // MaxGraphAllocatedNodesExceeded). Abandoning would be strictly worse: the replacement store
-      // would be subject to the same caps, losing all evaluations each move for nothing.
-      if (!haveWarnedStoreAtMaxCapacity)
+    // Bounds on the live (still reachable) part of the graph, carried over from the previous decision.
+    int pathLength = searchRootPathFromGraphRoot?.Count ?? 0;
+    long nodesAddedSince = Math.Max(0, totalNodes - graph.ReuseNodesAtLastDecision);
+    long liveUpper = Math.Min(totalNodes, (long)graph.ReuseLiveUpperBound + nodesAddedSince);
+    long liveLower = graph.ReuseLiveLowerBound;
+    bool irreversibleMovePlayed = pathLength < graph.ReusePathLengthAtLastDecision;
+    for (int i = graph.ReusePathLengthAtLastDecision; i < pathLength && !irreversibleMovePlayed; i++)
+    {
+      irreversibleMovePlayed = searchRootPathFromGraphRoot[i].MoveToChildIrreversible;
+    }
+    if (irreversibleMovePlayed)
+    {
+      liveLower = 0;   // the reachable set may have collapsed; nothing is known until it is counted
+    }
+
+    // Local helper: records the bounds on the graph (which stays in use) and returns a reuse decision.
+    long usedBytesMeasured = -1;
+    ReuseDecision Reuse(double countSeconds = 0.0, int nodesCounted = -1)
+    {
+      if (usedBytesMeasured >= 0)
       {
-        haveWarnedStoreAtMaxCapacity = true;
-        ConsoleUtils.WriteLineColored(ConsoleColor.Yellow,
-          $"Graph store at maximum permitted capacity ({graph.Store.MaxNodes:N0} nodes) but search "
-        + $"needs ~{minStoreNodesNeeded:N0}; searches will be bounded by the node capacity stop "
-        + $"(warning issued once).");
+        graph.ReuseUsedBytesAtLastDecision = usedBytesMeasured;
       }
-      return new ReuseDecision(GraphReuseAction.Reuse, null, 0.0, -1, default);
+      graph.ReuseLiveUpperBound = (int)liveUpper;
+      graph.ReuseLiveLowerBound = (int)Math.Min(liveLower, liveUpper);
+      graph.ReuseNodesAtLastDecision = totalNodes;
+      graph.ReusePathLengthAtLastDecision = pathLength;
+      return new ReuseDecision(GraphReuseAction.Reuse, null, countSeconds, nodesCounted, default);
     }
 
-    // Trivially small graph (by node count, not visits): always reuse (no BFS).
-    if (graph.Store.NodesStore.NumUsedNodes < TRIVIALLY_SMALL_NUM_NODES)
+    if (BenchForcedAction is int)
     {
-      return new ReuseDecision(GraphReuseAction.Reuse, null, 0.0, -1, default);
+      return Reuse();   // forced reuse (bench)
     }
 
-    // Plenty of memory free: reuse (no BFS). Memory is probed only past the trivially-small short-circuit.
-    double memoryUsedFraction = CurrentMemoryUsedFraction(paramsSearch, out long memoryUsedBytes);
-    if (memoryUsedFraction < 0.35)
+    // 2a. Trivially small graph: always reuse.
+    if (totalNodes < TRIVIALLY_SMALL_NUM_NODES)
     {
-      return new ReuseDecision(GraphReuseAction.Reuse, null, 0.0, -1, default);
+      return Reuse();
     }
 
+    // How much room is left, in nodes: in the store, and within the memory budget.
+    long maxMemoryBytes = paramsSearch.MaxMemoryBytes;
+    long usedBytes = ResidentMemoryBytes();
+    usedBytesMeasured = usedBytes;
+    benchLastMemBytes = usedBytes;
+    benchLastMemFraction = maxMemoryBytes > 0 ? usedBytes / (double)maxMemoryBytes : 0;
+
+    long storeRoomNodes = graph.Store.MaxNodes - nodesStore.NumTotalNodes;
+    long memoryRoomNodes = maxMemoryBytes > 0 ? (long)((maxMemoryBytes - usedBytes) / BYTES_PER_NODE) : long.MaxValue;
+    long roomNodes = Math.Min(storeRoomNodes, memoryRoomNodes);
+
+    // Nodes a move's search is expected to add. What recent searches on this graph actually added is the
+    // basis (largest of the last few, decaying). The estimate MCGSSearch made from the search limit
+    // (minStoreNodesNeeded = nodes in graph + 2 * estimate + 10,000) can be many times too high (it assumes
+    // the backend's nominal speed), so it only raises the figure, and by no more than a factor of two;
+    // it is used as it stands only when nothing has been observed yet.
+    long estimatedSearchNodes = minStoreNodesNeeded > 0
+      ? Math.Max(0, (minStoreNodesNeeded - nodesStore.NumTotalNodes - 10_000) / 2)
+      : 0;
+    long observedNodesPerSearch = Math.Max(nodesAddedSince, (long)(0.7 * graph.ReuseRecentNodesPerSearch));
+    graph.ReuseRecentNodesPerSearch = (int)Math.Min(int.MaxValue, observedNodesPerSearch);
+    long nodesPerMove = observedNodesPerSearch > 0
+      ? Math.Max(observedNodesPerSearch, Math.Min(estimatedSearchNodes, 2 * observedNodesPerSearch))
+      : Math.Max(1, estimatedSearchNodes);
+
+    // How fast the memory budget is actually being consumed per move of this engine. Other users of the
+    // same budget (notably the graph of a second engine in the same process) fill it too, so the growth
+    // of the process between two decisions on this graph is used whenever it exceeds this graph's own.
+    long memoryGrowthNodes = graph.ReuseUsedBytesAtLastDecision > 0
+      ? (long)(Math.Max(0, usedBytes - graph.ReuseUsedBytesAtLastDecision) / BYTES_PER_NODE)
+      : 0;
+    memoryGrowthNodes = Math.Max(memoryGrowthNodes, (long)(0.7 * graph.ReuseRecentMemoryGrowthNodes));
+    graph.ReuseRecentMemoryGrowthNodes = (int)Math.Min(int.MaxValue, memoryGrowthNodes);
+    long memoryNodesPerMove = Math.Max(nodesPerMove, memoryGrowthNodes);
+
+    double pressure = Math.Max(maxMemoryBytes > 0 ? usedBytes / (double)maxMemoryBytes : 0.0,
+                               nodesStore.NumTotalNodes / (double)graph.Store.MaxNodes);
+
+    // Memory is a reason to act only if this graph is a material part of what is in use: if the budget is
+    // exceeded for other reasons (e.g. a budget set below what the neural network alone occupies),
+    // discarding the graph move after move would cost everything and solve nothing.
+    bool graphIsMaterial = maxMemoryBytes <= 0 || totalNodes * BYTES_PER_NODE >= 0.05 * maxMemoryBytes;
+    bool storeNearlyFull = storeTooSmall || storeRoomNodes < MOVES_OF_HEADROOM_REQUIRED * nodesPerMove;
+    bool memoryNearlyFull = graphIsMaterial && memoryRoomNodes < MOVES_OF_HEADROOM_REQUIRED * memoryNodesPerMove;
+    bool mustAct = storeNearlyFull || memoryNearlyFull;
+
+    // Largest copy which fits in memory beside the existing graph.
+    long copyRoomNodes = maxMemoryBytes > 0 ? (long)(Math.Max(0, memoryRoomNodes) / COPY_MEMORY_OVERHEAD) : long.MaxValue;
+    bool copyWillSoonNotFit = maxMemoryBytes > 0
+                           && copyRoomNodes < liveUpper + GUARD_MOVES_LOOKAHEAD * memoryNodesPerMove;
+
+    // 2b. Plenty of room: reuse without measuring anything.
+    if (!mustAct && !copyWillSoonNotFit && pressure < OPPORTUNISTIC_MIN_PRESSURE)
+    {
+      return Reuse();
+    }
+
+    // 3. On which terms would an extraction be taken now?
+    double maxLiveFraction, maxTimeFraction;
+    string terms;
+    if (mustAct)
+    {
+      (maxLiveFraction, maxTimeFraction) = (OBLIGATORY_MAX_LIVE_FRACTION, OBLIGATORY_MAX_TIME_FRACTION);
+      terms = storeNearlyFull ? "node store nearly full" : "memory nearly full";
+    }
+    else if (copyWillSoonNotFit)
+    {
+      (maxLiveFraction, maxTimeFraction) = (GUARD_MAX_LIVE_FRACTION, GUARD_MAX_TIME_FRACTION);
+      terms = "a copy would soon not fit in memory";
+    }
+    else
+    {
+      (maxLiveFraction, maxTimeFraction) = (OPPORTUNISTIC_MAX_LIVE_FRACTION, OPPORTUNISTIC_MAX_TIME_FRACTION);
+      terms = "little of the graph still reachable";
+    }
+
+    // The largest live set that would be extracted on those terms.
     double availableTime = searchLimit.IsTimeLimit ? searchLimit.Value : double.MaxValue;
-    int totalNodes = graph.Store.NodesStore.NumUsedNodes;
-    bool highMemory = memoryUsedFraction > 0.70;
-
-    // Enumerate the nodes actually reachable from the search root (== what extraction would retain).
-    // This single BFS is reused by extraction (no second enumeration). It is early-aborted at the
-    // largest count that could still yield an extract, so its cost is bounded by the move's time
-    // budget and the retention ceiling:
-    //   retention ceiling: high mem -> HIGH_MEM_EXTRACT_MAX_RETENTION, moderate -> 0.30
-    //   time factor:       high mem -> 0.80,                           moderate -> 0.50 (loosest gate)
-    // For non-time-based searches the available*rate term is infinite and only the fraction cap binds.
-    double fracCeiling = highMemory ? HIGH_MEM_EXTRACT_MAX_RETENTION : 0.30;
-    double timeFactor = highMemory ? 0.80 : 0.50;
-    double fracCapNodes = fracCeiling * totalNodes;
-    double timeCapNodes = availableTime >= double.MaxValue
-      ? double.MaxValue
-      : timeFactor * availableTime * EXTRACT_NODES_PER_SEC;
-    int abortAbove = (int)Math.Min((double)int.MaxValue, Math.Min(fracCapNodes, timeCapNodes));
-
-    Stopwatch sw = Stopwatch.StartNew();
-    GraphExtractor.ReachableSet reachable = GraphExtractor.EnumerateReachable(graph, searchRootNodeInfo.ChildNode.Index, abortAbove);
-    double reachabilitySeconds = sw.Elapsed.TotalSeconds;
-
-    int reachableNodes = reachable.Count;
-    double reachableFraction = totalNodes > 0 ? (double)reachableNodes / totalNodes : 0.0;
-    double timeToExtract = reachableNodes / EXTRACT_NODES_PER_SEC;
-
-    if (highMemory)
+    double maxLive = maxLiveFraction * totalNodes;
+    if (availableTime < double.MaxValue)
     {
-      // Extract only if it frees a meaningful fraction AND fits the time budget.
-      if (reachableFraction <= HIGH_MEM_EXTRACT_MAX_RETENTION && timeToExtract <= 0.80 * availableTime)
-      {
-        return new ReuseDecision(GraphReuseAction.Extract,
-          $"high memory {memoryUsedFraction:P0} ({MemoryGBString(memoryUsedBytes, paramsSearch.MaxMemoryBytes)}); "
-        + $"{reachableNodes:N0} reachable ({reachableFraction:P0}, ~{timeToExtract:F1}s)",
-          reachabilitySeconds, reachableNodes, reachable);
-      }
+      // (Releasing the old graph costs the move nothing when it is done in the background.)
+      double disposeSeconds = DISPOSE_IN_BACKGROUND ? 0.0 : totalNodes * BYTES_PER_NODE / DISPOSE_BYTES_PER_SEC;
+      maxLive = Math.Min(maxLive, (maxTimeFraction * availableTime - disposeSeconds) * extractNodesPerSecond);
+    }
+    maxLive = Math.Min(maxLive, copyRoomNodes);                                    // both graphs must fit
+    if (mustAct)
+    {
+      // ... and the extraction must actually leave room for the moves to come.
+      maxLive = Math.Min(maxLive, totalNodes + roomNodes - MOVES_OF_HEADROOM_REQUIRED * memoryNodesPerMove);
+    }
 
-      // Can't usefully shrink: free the memory only when it is critical (> 90%); otherwise keep the graph.
-      return memoryUsedFraction > 0.90
+    string Situation() =>
+      $"{terms}: {totalNodes:N0} nodes, memory {MemoryGBString(usedBytes, maxMemoryBytes)} ({pressure:P0} pressure), "
+    + $"room for {Math.Min(storeRoomNodes / (double)nodesPerMove, memoryRoomNodes / (double)memoryNodesPerMove):F1} moves";
+
+    // Is a count worth making? Only if the live set could be within the limit: it is known to exceed
+    // liveLower, and (having exceeded an earlier threshold) is not counted again until the threshold has grown.
+    bool smallEnoughToBother = mustAct || totalNodes >= MIN_NODES_FOR_OPPORTUNISTIC_EXTRACT;
+    bool couldQualify = maxLive >= 1
+                     && smallEnoughToBother
+                     && (liveLower == 0 || liveLower * RECOUNT_THRESHOLD_GROWTH <= maxLive);
+    if (!couldQualify)
+    {
+      return mustAct
         ? new ReuseDecision(GraphReuseAction.Abandon,
-            $"critical memory {memoryUsedFraction:P0} ({MemoryGBString(memoryUsedBytes, paramsSearch.MaxMemoryBytes)}); "
-          + $"extraction won't help ({reachableFraction:P0} reachable)",
-            reachabilitySeconds, reachableNodes, reachable)
-        : new ReuseDecision(GraphReuseAction.Reuse, null, reachabilitySeconds, reachableNodes, reachable);
+            maxLive < 1
+              ? $"{Situation()}; no extraction could make enough room in the time and memory available"
+              : $"{Situation()}; extraction not possible (at least {liveLower:N0} nodes still reachable, "
+              + $"limit {maxLive:N0})", 0.0, -1, default)
+        : Reuse();
     }
 
-    // Moderate memory (0.35 - 0.70): extract only when most of the graph is stale and extraction is cheap.
-    if (reachableFraction < 0.30 && timeToExtract < 0.25 * availableTime)
+    // Count what is reachable, stopping once it exceeds the limit. (The result is reused by the extraction.)
+    Stopwatch sw = Stopwatch.StartNew();
+    GraphExtractor.ReachableSet reachable =
+      GraphExtractor.EnumerateReachable(graph, searchRootNodeInfo.ChildNode.Index, (int)Math.Min(int.MaxValue, maxLive));
+    double countSecs = sw.Elapsed.TotalSeconds;
+
+    if (!reachable.Aborted && !mustAct && copyWillSoonNotFit)
+    {
+      // The guarded terms were entered on the strength of an UPPER BOUND on the live set. Now that it has
+      // been counted: if a copy of what is actually reachable will still fit two moves from now there is
+      // no urgency after all, and the extraction is taken only if it also meets the opportunistic terms.
+      bool stillAtRisk = copyRoomNodes < reachable.Count + GUARD_MOVES_LOOKAHEAD * memoryNodesPerMove;
+      if (!stillAtRisk)
+      {
+        double opportunisticMaxLive = OPPORTUNISTIC_MAX_LIVE_FRACTION * totalNodes;
+        if (availableTime < double.MaxValue)
+        {
+          opportunisticMaxLive = Math.Min(opportunisticMaxLive,
+                                          OPPORTUNISTIC_MAX_TIME_FRACTION * availableTime * extractNodesPerSecond);
+        }
+
+        bool meetsOpportunisticTerms = pressure >= OPPORTUNISTIC_MIN_PRESSURE
+                                    && totalNodes >= MIN_NODES_FOR_OPPORTUNISTIC_EXTRACT
+                                    && reachable.Count <= opportunisticMaxLive;
+        if (!meetsOpportunisticTerms)
+        {
+          // Keep the graph; the exact count makes the bounds tight for the moves which follow.
+          liveUpper = reachable.Count;
+          liveLower = reachable.Count;
+          return Reuse(countSecs, reachable.Count);
+        }
+        terms = "little of the graph still reachable";
+      }
+    }
+
+    if (!reachable.Aborted)
     {
       return new ReuseDecision(GraphReuseAction.Extract,
-        $"only {reachableFraction:P0} of nodes reachable; extraction quick (~{timeToExtract:F1}s)",
-        reachabilitySeconds, reachableNodes, reachable);
+        $"{Situation()}; {reachable.Count:N0} reachable ({(double)reachable.Count / totalNodes:P0}, "
+      + $"~{reachable.Count / extractNodesPerSecond:F1}s)",
+        countSecs, reachable.Count, reachable);
     }
 
-    if (reachableFraction < 0.10 && timeToExtract < 0.50 * availableTime)
-    {
-      return new ReuseDecision(GraphReuseAction.Extract,
-        $"only {reachableFraction:P0} of nodes reachable; extraction affordable (~{timeToExtract:F1}s)",
-        reachabilitySeconds, reachableNodes, reachable);
-    }
-
-    // Otherwise: reuse.
-    return new ReuseDecision(GraphReuseAction.Reuse, null, reachabilitySeconds, reachableNodes, reachable);
+    // More is reachable than would be extracted.
+    liveLower = reachable.Count;
+    return mustAct
+      ? new ReuseDecision(GraphReuseAction.Abandon,
+          $"{Situation()}; extraction not possible (more than {maxLive:N0} nodes still reachable)",
+          countSecs, reachable.Count, default)
+      : Reuse(countSecs, reachable.Count);
   }
+
+
+  /// <summary>
+  /// Resident memory of this process in bytes (what the operating system and an operator see).
+  /// Read directly from /proc on Linux (one small read; no garbage collection is forced).
+  /// </summary>
+  static long ResidentMemoryBytes()
+  {
+    try
+    {
+      if (OperatingSystem.IsLinux())
+      {
+        // /proc/self/statm: size resident shared text lib data dt (in pages)
+        string statm = System.IO.File.ReadAllText("/proc/self/statm");
+        int firstSpace = statm.IndexOf(' ');
+        int secondSpace = statm.IndexOf(' ', firstSpace + 1);
+        if (firstSpace > 0 && secondSpace > firstSpace
+         && long.TryParse(statm.AsSpan(firstSpace + 1, secondSpace - firstSpace - 1), out long residentPages))
+        {
+          return residentPages * System.Environment.SystemPageSize;
+        }
+      }
+    }
+    catch (Exception)
+    {
+    }
+
+    return HardwareManager.GetProcessMemoryInfo().WorkingSetBytes;
+  }
+
 
   #endregion
 
   #region Memory + Logging
-
-  /// <summary>
-  /// Current process memory usage as a fraction of the configured maximum
-  /// (private bytes / MaxMemoryBytes). A gen-0 collection is forced first so the
-  /// reading is not inflated by short-lived garbage.
-  /// </summary>
-  private static double CurrentMemoryUsedFraction(ParamsSearch paramsSearch, out long usedBytes)
-  {
-    GC.Collect(0);
-    HardwareManager.ProcessMemoryInfo memInfo = HardwareManager.GetProcessMemoryInfo();
-    usedBytes = memInfo.PrivateBytes;
-    return usedBytes / (double)paramsSearch.MaxMemoryBytes;
-  }
-
 
   /// <summary>
   /// Formats a used/max memory pair as "used/max GB" (binary GiB, matching how MaxMemoryBytes is configured).
@@ -608,8 +911,9 @@ public static class GraphReuseManager
   private static void LogAbandon(Graph graph, GraphRootToSearchRootNodeInfo searchRootNodeInfo, string reason)
   {
     GNodeStore nodesStore = graph.Store.NodesStore;
-    ConsoleUtils.WriteLineColored(ConsoleColor.Yellow,
-      $"Graph ABANDON: {reason} "
+    // In red: abandoning discards every evaluation in the graph, so it should never pass unnoticed.
+    ConsoleUtils.WriteLineColored(ConsoleColor.Red,
+      $"*** GRAPH ABANDONED *** {reason} "
     + $"(graphRootN={graph.GraphRootNode.N:N0}, searchRootN={searchRootNodeInfo.ChildNode.N:N0}, "
     + $"store {nodesStore.NumTotalNodes:N0}/{nodesStore.MaxNodes:N0} nodes "
     + $"{FractionString(nodesStore.NumTotalNodes, nodesStore.MaxNodes)} full) {StatsSummary()}");

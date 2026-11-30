@@ -233,6 +233,37 @@ public class GEdgeStore
 
 
   /// <summary>
+  /// Allocates a contiguous run of edge blocks (thread-safe) and returns the index of the first.
+  /// Used by graph extraction, where each copying thread takes a private run of blocks so that
+  /// concurrently copying threads do not all first-touch the same pages of the store.
+  /// </summary>
+  public long AllocateBlocks(int numBlocks)
+  {
+    long newNextFreeBlockIndex = Interlocked.Add(ref nextFreeBlockIndex.Value, numBlocks);
+
+    long newNumBlocks = newNextFreeBlockIndex + 1 + BUFFER_EXTRA_BLOCKS;
+    if (newNumBlocks >= edgeStoreMemoryBuffer.Length)
+    {
+      throw new Exception($"GEdgeStore overflow, max size {edgeStoreMemoryBuffer.Length} blocks "
+                        + $"({edgeStoreMemoryBuffer.Length * NUM_EDGES_PER_BLOCK} edges). ");
+    }
+
+    if (edgeStoreMemoryBuffer.NumItemsAllocated <= newNumBlocks)
+    {
+      lock (lockObj)
+      {
+        if (edgeStoreMemoryBuffer.NumItemsAllocated <= newNumBlocks)
+        {
+          edgeStoreMemoryBuffer.InsureAllocated(newNumBlocks);
+        }
+      }
+    }
+
+    return newNextFreeBlockIndex - numBlocks;
+  }
+
+
+  /// <summary>
   /// Returns reference to GEdgeStruct at a specified block index.
   /// </summary>
   /// <param name="blockIndex"></param>

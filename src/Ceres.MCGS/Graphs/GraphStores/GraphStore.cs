@@ -253,6 +253,12 @@ public partial class GraphStore : IDisposable
 
     priorPositions ??= PositionWithHistory.StartPosition;
 
+    // Take a private copy, exactly as the constructor does. Without it a rewritten or extracted graph
+    // holds the CALLER's object: if the caller later appends moves to it (any game loop which keeps one
+    // running PositionWithHistory), the graph's root history silently advances with it, the next search
+    // finds a zero-length path to the "current" position, and searches the stale root position.
+    priorPositions = new PositionWithHistory(priorPositions);
+
     // Initialize collection of hashes associated with positions in history.
     PosHash96MultisetRunning initialRunningHash = default;
     HistoryHashes = new(priorPositions, initialRunningHash);
