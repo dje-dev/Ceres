@@ -94,7 +94,7 @@ public static class UCIInfoMCGS
       return null;
     }
 
-    float elapsedTimeSeconds = wasInstamove ? 0 : (float)(DateTime.Now - manager.StartTimeThisSearch).TotalSeconds;
+    float elapsedTimeSeconds = wasInstamove ? 0 : (float)manager.ElapsedSecondsThisSearch;
 
     // Avoid showing PV which extends to tiny fraction of the graph
     int minN = (int)Math.Max(1, (int)manager.Engine.SearchRootNode.N * 0.0001f);

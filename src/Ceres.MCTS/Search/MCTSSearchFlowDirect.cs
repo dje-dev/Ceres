@@ -51,14 +51,14 @@ namespace Ceres.MCTS.Search
     {
       if (finalizingTask != null)
       {
-        DateTime timeStartedWait = default;
+        long timeStartedWaitTimestamp = 0;
 
         bool waited = false;
         if (finalizingTask.IsCompleted)
         {
-          if (timeLastNNFinished != default)
+          if (timeLastNNFinishedTimestamp != 0)
           {
-            float lastNNIdleTimeSecs = (float)(DateTime.Now - timeLastNNFinished).TotalSeconds;
+            float lastNNIdleTimeSecs = (float)Stopwatch.GetElapsedTime(timeLastNNFinishedTimestamp).TotalSeconds;
             LastNNIdleTimeSecs = lastNNIdleTimeSecs;
             TotalNNIdleTimeSecs += lastNNIdleTimeSecs;
           }
@@ -79,7 +79,7 @@ namespace Ceres.MCTS.Search
 
           if (!finalizingTask.IsCompleted)
           {
-            if (CeresEnvironment.MONITORING_METRICS) timeStartedWait = DateTime.Now;
+            if (CeresEnvironment.MONITORING_METRICS) timeStartedWaitTimestamp = Stopwatch.GetTimestamp();
           }
         }
 
@@ -87,9 +87,9 @@ namespace Ceres.MCTS.Search
 
         MCTSNodesSelectedSet resultNodes = finalizingTask.Result;
 
-        if (timeStartedWait != default)
+        if (timeStartedWaitTimestamp != 0)
         {
-          TotalNNWaitTimeSecs += (float)(DateTime.Now - timeStartedWait).TotalSeconds;
+          TotalNNWaitTimeSecs += (float)Stopwatch.GetElapsedTime(timeStartedWaitTimestamp).TotalSeconds;
         }
 
         if (DUMP_WAITING && waited && resultNodes != null)
@@ -608,7 +608,9 @@ namespace Ceres.MCTS.Search
 
     enum ApplyMode { ApplyNone, ApplyIfImmediate, ApplyAll };
 
-    DateTime timeLastNNFinished;
+    // Monotonic timestamp of when the last neural network evaluation finished
+    // (0 if none yet), used to measure idle time between evaluations.
+    long timeLastNNFinishedTimestamp;
 
 
     private MCTSNodesSelectedSet LaunchEvaluate(MCTSManager manager, int numNodesTargeted,
@@ -634,7 +636,7 @@ namespace Ceres.MCTS.Search
         BlockNNEval2.Evaluate(manager.Context, nodes.NodesNN);
       }
 
-      timeLastNNFinished = DateTime.Now;
+      timeLastNNFinishedTimestamp = Stopwatch.GetTimestamp();
       return nodes;
     }
   }

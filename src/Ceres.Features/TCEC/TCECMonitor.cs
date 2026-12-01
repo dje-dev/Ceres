@@ -644,7 +644,7 @@ public static class TCECMonitor
   {
     try
     {
-      double secs = (DateTime.Now - mgr.StartTimeThisSearch).TotalSeconds;
+      double secs = mgr.ElapsedSecondsThisSearch;
       if (secs < 0.1)
       {
         return "";

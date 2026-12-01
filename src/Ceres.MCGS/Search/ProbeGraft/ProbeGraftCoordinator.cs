@@ -445,7 +445,7 @@ public sealed class ProbeGraftCoordinator : IDisposable
                                     Manager.NumEvalsThisSearch, proberLast != null, proberLast?.Depth ?? 0,
                                     proberLast != null && RootMoveRaw(Manager.Engine, proberLast.BestMove) == traceFinalRaw,
                                     advTraceAlwaysRootMoves.Contains(traceFinalRaw),
-                                    Stats.AdvocateSoloHeldMs, (DateTime.Now - Manager.StartTimeThisSearch).TotalMilliseconds);
+                                    Stats.AdvocateSoloHeldMs, (Manager.ElapsedSecondsThisSearch * 1000));
         }
         // The attention snapshot must not outlive this coordinator: node indices survive only
         // until the next graph rewrite, and the next search's advocate re-establishes quickly.
@@ -1374,7 +1374,7 @@ public sealed class ProbeGraftCoordinator : IDisposable
     {
       return Manager.NumNodesVisitedThisSearch / (double)limit.Value;
     }
-    return (DateTime.Now - Manager.StartTimeThisSearch).TotalSeconds / limit.Value;
+    return Manager.ElapsedSecondsThisSearch / limit.Value;
   }
 
 

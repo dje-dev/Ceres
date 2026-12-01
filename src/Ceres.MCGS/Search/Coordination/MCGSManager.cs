@@ -180,13 +180,70 @@ public partial class MCGSManager : IDisposable
   /// <summary>
   /// Time when search method was first invoked.
   /// </summary>
-  public DateTime StartTimeThisSearch;
+  /// <remarks>
+  /// This value is retained only for display/logging purposes.
+  /// Elapsed time during search is measured by ElapsedSecondsThisSearch
+  /// (which is immune to changes in the system clock).
+  /// </remarks>
+  public DateTime StartTimeThisSearch
+  {
+    get => startTimeThisSearch;
+    set
+    {
+      startTimeThisSearch = value;
+      startTimestampThisSearch = Stopwatch.GetTimestamp();
+      startAlreadyElapsedSecsThisSearch = Math.Max(0, (DateTime.Now - value).TotalSeconds);
+    }
+  }
 
   /// <summary>
-  /// Time when visits were started 
+  /// Time when visits were started
   /// (after any preparatory steps such as graph reuse preparation).
   /// </summary>
-  public DateTime StartTimeFirstVisit;
+  /// <remarks>
+  /// This value is retained only for display/logging purposes.
+  /// Elapsed time since first visit is measured by ElapsedSecondsSinceFirstVisit
+  /// (which is immune to changes in the system clock).
+  /// </remarks>
+  public DateTime StartTimeFirstVisit
+  {
+    get => startTimeFirstVisit;
+    set
+    {
+      startTimeFirstVisit = value;
+      startTimestampFirstVisit = Stopwatch.GetTimestamp();
+      startAlreadyElapsedSecsFirstVisit = Math.Max(0, (DateTime.Now - value).TotalSeconds);
+    }
+  }
+
+  private DateTime startTimeThisSearch;
+  private DateTime startTimeFirstVisit;
+
+  // Monotonic (Stopwatch) anchors corresponding to the start times above, together with any
+  // time which had already elapsed when those start times were recorded (the start time of a
+  // search is captured by the caller slightly before the manager is constructed).
+  // All elapsed time used by the search (time limit checks, NPS estimation, reported times)
+  // is derived from these anchors rather than from differences of wall clock times, so that
+  // a change to the system clock during a search (such as a daylight saving transition
+  // or an NTP adjustment) cannot distort the measured search duration.
+  private long startTimestampThisSearch = Stopwatch.GetTimestamp();
+  private long startTimestampFirstVisit = Stopwatch.GetTimestamp();
+  private double startAlreadyElapsedSecsThisSearch;
+  private double startAlreadyElapsedSecsFirstVisit;
+
+  /// <summary>
+  /// Number of seconds elapsed since the search was started,
+  /// measured using a monotonic clock.
+  /// </summary>
+  public double ElapsedSecondsThisSearch => startAlreadyElapsedSecsThisSearch
+                                          + Stopwatch.GetElapsedTime(startTimestampThisSearch).TotalSeconds;
+
+  /// <summary>
+  /// Number of seconds elapsed since visits were started (see StartTimeFirstVisit),
+  /// measured using a monotonic clock.
+  /// </summary>
+  public double ElapsedSecondsSinceFirstVisit => startAlreadyElapsedSecsFirstVisit
+                                               + Stopwatch.GetElapsedTime(startTimestampFirstVisit).TotalSeconds;
 
   /// <summary>
   /// Search limit initially allocated.
@@ -703,7 +760,7 @@ public partial class MCGSManager : IDisposable
     // values reflect begin->end of the real search and are not inflated by idle wall-clock before
     // a later dump command. The denominator is this whole-search time, so the busy fraction
     // accounts for any C# overhead outside the GPU-bound inner loop as well.
-    manager.TimeElapsedTotalSeconds = (DateTime.Now - manager.StartTimeThisSearch).TotalSeconds;
+    manager.TimeElapsedTotalSeconds = manager.ElapsedSecondsThisSearch;
     var backendTracker = manager.EvaluatorsSet?.BackendTimeTracker;
     manager.TimeDeviceBackendWaitSeconds = (backendTracker?.EverUsed ?? false) ? backendTracker.BusySeconds : double.NaN;
     manager.TimeDeviceBackendIdleSeconds = double.IsNaN(manager.TimeDeviceBackendWaitSeconds)

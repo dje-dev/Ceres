@@ -110,7 +110,7 @@ namespace Ceres.Features.Tournaments.Streaming
       float qBest = root.BestMoveInfo(false).QOfBest;
       int cp = (int)Math.Round(Ceres.Chess.LC0.Positions.EncodedEvalLogistic.WinLossToCentipawn(qBest));
 
-      float elapsedSec = (float)(DateTime.Now - m.StartTimeThisSearch).TotalSeconds;
+      float elapsedSec = (float)m.ElapsedSecondsThisSearch;
       long nodes = root.N;
       int nps = elapsedSec > 0 ? (int)Math.Round(nodes / elapsedSec) : 0;
       int depth = (int)Math.Round(m.Context.AvgDepth);
@@ -161,7 +161,7 @@ namespace Ceres.Features.Tournaments.Streaming
       float qBest = best.QOfBest;
       int cp = (int)Math.Round(Ceres.Chess.LC0.Positions.EncodedEvalLogistic.WinLossToCentipawn(qBest));
 
-      float elapsedSec = (float)(DateTime.Now - m.StartTimeThisSearch).TotalSeconds;
+      float elapsedSec = (float)m.ElapsedSecondsThisSearch;
       int nodesThisSearch = m.NumNodesVisitedThisSearch;
       int nps = elapsedSec > 0 ? (int)Math.Round(nodesThisSearch / elapsedSec) : 0;
       int eps = elapsedSec > 0 ? (int)Math.Round(m.NumEvalsThisSearch / elapsedSec) : 0;

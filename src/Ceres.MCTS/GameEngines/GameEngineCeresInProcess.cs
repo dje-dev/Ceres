@@ -548,7 +548,7 @@ public class GameEngineCeresInProcess : GameEngine
     // (unless first move, since extra overhead is perhaps unavoidable in that situation).
     if (!isFirstMoveOfGame)
     {
-      TimeSpan elapsedTime = DateTime.Now - lastSearchStartTime;
+      double elapsedTimeSecs = SecondsSinceLastSearchStart;
       if (Search.Manager.SearchLimit.IsTimeLimit)
       {
         if (Search.Manager.SearchLimit.IsPerGameLimit)
@@ -556,7 +556,7 @@ public class GameEngineCeresInProcess : GameEngine
           throw new NotImplementedException();
         }
 
-        float timeOvershoot = (float)elapsedTime.TotalSeconds - Search.Manager.SearchLimit.Value;
+        float timeOvershoot = (float)elapsedTimeSecs - Search.Manager.SearchLimit.Value;
         MCTSEventSource.MaximumTimeAllotmentOvershoot = Math.Max(MCTSEventSource.MaximumTimeAllotmentOvershoot, timeOvershoot);
       }
     }

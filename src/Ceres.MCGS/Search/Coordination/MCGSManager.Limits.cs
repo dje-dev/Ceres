@@ -46,7 +46,7 @@ public partial class MCGSManager : IDisposable
         return int.MaxValue;
       }
 
-      float elapsedTime = (float)(DateTime.Now - StartTimeThisSearch).TotalSeconds;
+      float elapsedTime = (float)ElapsedSecondsThisSearch;
       float remainingTime = SearchLimit.Value - elapsedTime;
 
       // TODO: tune these based on hardware and network (EstimatedNPS)
@@ -94,7 +94,7 @@ public partial class MCGSManager : IDisposable
         return float.MaxValue;
       }
 
-      float elapsedTime = (float)(DateTime.Now - StartTimeThisSearch).TotalSeconds;
+      float elapsedTime = (float)ElapsedSecondsThisSearch;
       float remainingTime = SearchLimit.Value - elapsedTime;
       return remainingTime;
     }
@@ -239,7 +239,7 @@ public partial class MCGSManager : IDisposable
     const float MIN_TIME = 0.02f;
     const float MIN_VISITS = 10;
 
-    float elapsedSecs = (float)(DateTime.Now - StartTimeFirstVisit).TotalSeconds;
+    float elapsedSecs = (float)ElapsedSecondsSinceFirstVisit;
     bool insufficientData = elapsedSecs < MIN_TIME || NumNodesVisitedThisSearch < MIN_VISITS;
     estimatedNPS = insufficientData ? float.NaN : NumNodesVisitedThisSearch / elapsedSecs;
   }
@@ -277,7 +277,7 @@ public partial class MCGSManager : IDisposable
         return null; // unkown
       }
 
-      float elapsedTime = (float)(DateTime.Now - StartTimeThisSearch).TotalSeconds;
+      float elapsedTime = (float)ElapsedSecondsThisSearch;
       float remainingTime = SearchLimit.Value - elapsedTime;
 
       return (int)MathF.Max(0, remainingTime * estNPS);

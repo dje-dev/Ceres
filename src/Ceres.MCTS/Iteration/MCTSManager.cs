@@ -115,13 +115,70 @@ namespace Ceres.MCTS.Iteration
     /// <summary>
     /// Time when search method was first invoked.
     /// </summary>
-    public DateTime StartTimeThisSearch;
+    /// <remarks>
+    /// This value is retained only for display/logging purposes.
+    /// Elapsed time during search is measured by ElapsedSecondsThisSearch
+    /// (which is immune to changes in the system clock).
+    /// </remarks>
+    public DateTime StartTimeThisSearch
+    {
+      get => startTimeThisSearch;
+      set
+      {
+        startTimeThisSearch = value;
+        startTimestampThisSearch = Stopwatch.GetTimestamp();
+        startAlreadyElapsedSecsThisSearch = Math.Max(0, (DateTime.Now - value).TotalSeconds);
+      }
+    }
 
     /// <summary>
-    /// Time when visits were started 
+    /// Time when visits were started
     /// (after any preparatory steps such as tree reuse preparation).
     /// </summary>
-    public DateTime StartTimeFirstVisit;
+    /// <remarks>
+    /// This value is retained only for display/logging purposes.
+    /// Elapsed time since first visit is measured by ElapsedSecondsSinceFirstVisit
+    /// (which is immune to changes in the system clock).
+    /// </remarks>
+    public DateTime StartTimeFirstVisit
+    {
+      get => startTimeFirstVisit;
+      set
+      {
+        startTimeFirstVisit = value;
+        startTimestampFirstVisit = Stopwatch.GetTimestamp();
+        startAlreadyElapsedSecsFirstVisit = Math.Max(0, (DateTime.Now - value).TotalSeconds);
+      }
+    }
+
+    private DateTime startTimeThisSearch;
+    private DateTime startTimeFirstVisit;
+
+    // Monotonic (Stopwatch) anchors corresponding to the start times above, together with any
+    // time which had already elapsed when those start times were recorded (the start time of a
+    // search is captured by the caller slightly before the manager is constructed).
+    // All elapsed time used by the search (time limit checks, NPS estimation, reported times)
+    // is derived from these anchors rather than from differences of wall clock times, so that
+    // a change to the system clock during a search (such as a daylight saving transition
+    // or an NTP adjustment) cannot distort the measured search duration.
+    private long startTimestampThisSearch = Stopwatch.GetTimestamp();
+    private long startTimestampFirstVisit = Stopwatch.GetTimestamp();
+    private double startAlreadyElapsedSecsThisSearch;
+    private double startAlreadyElapsedSecsFirstVisit;
+
+    /// <summary>
+    /// Number of seconds elapsed since the search was started,
+    /// measured using a monotonic clock.
+    /// </summary>
+    public double ElapsedSecondsThisSearch => startAlreadyElapsedSecsThisSearch
+                                            + Stopwatch.GetElapsedTime(startTimestampThisSearch).TotalSeconds;
+
+    /// <summary>
+    /// Number of seconds elapsed since visits were started (see StartTimeFirstVisit),
+    /// measured using a monotonic clock.
+    /// </summary>
+    public double ElapsedSecondsSinceFirstVisit => startAlreadyElapsedSecsFirstVisit
+                                                 + Stopwatch.GetElapsedTime(startTimestampFirstVisit).TotalSeconds;
 
     /// <summary>
     /// Search limit initially allocated.
@@ -477,12 +534,13 @@ namespace Ceres.MCTS.Iteration
     }
 
 
-    static DateTime lastMemoryExhaustionCheck = DateTime.Now;
+    static long lastMemoryExhaustionCheckTimestamp = Stopwatch.GetTimestamp();
 
     private static void CheckMemoryExhaustion()
     {
-      // For efficiency reasons only check periodically (PagedMemorySize call is expensive)
-      if ((DateTime.Now - lastMemoryExhaustionCheck).TotalSeconds > 30)
+      // For efficiency reasons only check periodically (PagedMemorySize call is expensive).
+      // A monotonic timestamp is used so this interval is unaffected by changes in the system clock.
+      if (Stopwatch.GetElapsedTime(lastMemoryExhaustionCheckTimestamp).TotalSeconds > 30)
       {
 #if NOT_USED
         // TODO: make this dependent on RAM available
@@ -494,7 +552,7 @@ namespace Ceres.MCTS.Iteration
         }
 #endif
 
-        lastMemoryExhaustionCheck = DateTime.Now;
+        lastMemoryExhaustionCheckTimestamp = Stopwatch.GetTimestamp();
       }
     }
 
@@ -1149,7 +1207,7 @@ namespace Ceres.MCTS.Iteration
           return int.MaxValue;
         }
 
-        float elapsedTime = (float)(DateTime.Now - StartTimeThisSearch).TotalSeconds;
+        float elapsedTime = (float)ElapsedSecondsThisSearch;
         float remainingTime = SearchLimit.Value - elapsedTime;
 
         // TODO: tune these based on hardware and network (EstimatedNPS)
@@ -1190,7 +1248,7 @@ namespace Ceres.MCTS.Iteration
           return float.MaxValue;
         }
 
-        float elapsedTime = (float)(DateTime.Now - StartTimeThisSearch).TotalSeconds;
+        float elapsedTime = (float)ElapsedSecondsThisSearch;
         float remainingTime = SearchLimit.Value - elapsedTime;
         return remainingTime;
       }
@@ -1266,7 +1324,7 @@ namespace Ceres.MCTS.Iteration
       const float MIN_TIME = 0.02f;
       const float MIN_VISITS = 10;
 
-      float elapsedSecs = (float)(DateTime.Now - StartTimeFirstVisit).TotalSeconds;
+      float elapsedSecs = (float)ElapsedSecondsSinceFirstVisit;
       bool insufficientData = elapsedSecs < MIN_TIME || NumNodesVisitedThisSearch < MIN_VISITS;
       estimatedNPS = insufficientData ? float.NaN : NumNodesVisitedThisSearch / elapsedSecs;
     }
@@ -1298,7 +1356,7 @@ namespace Ceres.MCTS.Iteration
           return null; // unkown
         }
 
-        float elapsedTime = (float)(DateTime.Now - StartTimeThisSearch).TotalSeconds;
+        float elapsedTime = (float)ElapsedSecondsThisSearch;
         float remainingTime = SearchLimit.Value - elapsedTime;
 
         return (int)MathF.Max(0, remainingTime * estNPS);

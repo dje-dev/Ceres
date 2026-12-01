@@ -300,7 +300,7 @@ public partial class MCGSManager
       // would otherwise accrue between the search finishing and this dump being requested.
       bool searchCompleted = !double.IsNaN(TimeElapsedTotalSeconds);
       double searchSecs = searchCompleted ? TimeElapsedTotalSeconds
-                                          : (DateTime.Now - StartTimeThisSearch).TotalSeconds;
+                                          : ElapsedSecondsThisSearch;
       writer.WriteLine($"Elapsed Search Time         {searchSecs,14:F2}");
 
       // Device backend utilization: fraction of the search wall-clock during which at least one

@@ -94,7 +94,7 @@ namespace Ceres.MCTS.Utils
         return null;
       }
 
-      float elapsedTimeSeconds = wasInstamove ? 0 : (float)(DateTime.Now - manager.StartTimeThisSearch).TotalSeconds;
+      float elapsedTimeSeconds = wasInstamove ? 0 : (float)manager.ElapsedSecondsThisSearch;
 
       // Get the principal variation (the first move of which will be the best move)
       SearchPrincipalVariation pv = null;

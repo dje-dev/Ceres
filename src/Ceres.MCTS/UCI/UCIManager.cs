@@ -15,6 +15,7 @@
 
 using System;
 using System.IO;
+using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Collections.Generic;
@@ -893,8 +894,10 @@ public partial class UCIManager
   /// <returns></returns>
   private GameEngineSearchResultCeres RunSearch(SearchLimit searchLimit)
   {
-    DateTime firstInfoUpdate = DateTime.Now;
-    DateTime lastInfoUpdate = DateTime.Now;
+    // Monotonic timestamps (rather than wall clock times) so that the pacing of
+    // the info updates is unaffected by any change in the system clock during a search.
+    long firstInfoUpdateTimestamp = Stopwatch.GetTimestamp();
+    long lastInfoUpdateTimestamp = firstInfoUpdateTimestamp;
 
     int numUpdatesSent = 0;
 
@@ -902,9 +905,9 @@ public partial class UCIManager
       (manager) =>
       {
         // Choose an appropriate update interval, less frequent for longer searches.
-        DateTime now = DateTime.Now;
-        float timeSinceFirstUpdate = (float)(now - firstInfoUpdate).TotalSeconds;
-        float timeSinceLastUpdate = (float)(now - lastInfoUpdate).TotalSeconds;
+        long nowTimestamp = Stopwatch.GetTimestamp();
+        float timeSinceFirstUpdate = (float)Stopwatch.GetElapsedTime(firstInfoUpdateTimestamp, nowTimestamp).TotalSeconds;
+        float timeSinceLastUpdate = (float)Stopwatch.GetElapsedTime(lastInfoUpdateTimestamp, nowTimestamp).TotalSeconds;
         bool isFirstUpdate = numUpdatesSent == 0;
         float UPDATE_INTERVAL_SECONDS = 0;
         if (isFirstUpdate)
@@ -929,7 +932,7 @@ public partial class UCIManager
           OutputUCIInfo(CeresEngine.Search.Manager, CeresEngine.Search.SearchRootNode);
 
           numUpdatesSent++;
-          lastInfoUpdate = now;
+          lastInfoUpdateTimestamp = nowTimestamp;
         }
       };
 
@@ -993,7 +996,7 @@ public partial class UCIManager
       }
 
       // Finally show moves that had no visits
-      float elapsedTimeSeconds = (float)(DateTime.Now - manager.StartTimeThisSearch).TotalSeconds;
+      float elapsedTimeSeconds = (float)manager.ElapsedSecondsThisSearch;
       string timeStr = $"{elapsedTimeSeconds * 1000.0f:F0}";
       for (int i = multiPVIndex - 1; i < numPV; i++)
       {

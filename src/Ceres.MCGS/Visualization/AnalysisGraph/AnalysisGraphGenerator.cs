@@ -380,7 +380,7 @@ public class AnalysisGraphGenerator
         {
           float fracOfTheseNodes = (float)node.N / sumNAllSelectedNodes;
           float thisFrac = RELATIVE_FRAC_REF_ENGINE * fracOfTheseNodes * fracThisParent;
-          float timeRootSearch = (float)(DateTime.Now - search.Manager.StartTimeThisSearch).TotalSeconds;
+          float timeRootSearch = (float)search.Manager.ElapsedSecondsThisSearch;
           float refEngineSearchTime = timeRootSearch * thisFrac;
           limit = SearchLimit.SecondsPerMove(refEngineSearchTime * Options.RelativeTimeReferenceEngine);
         }

@@ -189,7 +189,7 @@ namespace Ceres.MCTS.Iteration
       writer.WriteLine($"SearchLimitInitial.Value   {SearchLimitInitial.Value,14:N2}");
       writer.WriteLine($"SearchLimit.FracExtensible {SearchLimit.FractionExtensibleIfNeeded,14:N2}");
       writer.WriteLine($"FractionExtended           {searchRootNode.Context.Manager.FractionExtendedSoFar,14:F2}");
-      writer.WriteLine($"Elapsed Search Time        {(DateTime.Now - StartTimeThisSearch).TotalSeconds,14:F2}");
+      writer.WriteLine($"Elapsed Search Time        {ElapsedSecondsThisSearch,14:F2}");
 
       writer.WriteLine($"FractionSearchRemaining    {FractionSearchRemaining,14:F3}");
       writer.WriteLine($"Estimated NPS              {EstimatedNPS,14:N0}");

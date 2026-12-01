@@ -19,6 +19,7 @@ using Ceres.Chess.Positions;
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 
 #endregion
 
@@ -71,6 +72,18 @@ namespace Ceres.Chess.GameEngines
 
 
     protected DateTime lastSearchStartTime;
+
+    /// <summary>
+    /// Monotonic timestamp corresponding to lastSearchStartTime, used for measuring
+    /// elapsed search time so that the measurement is unaffected by any
+    /// change in the system clock (such as a daylight saving transition).
+    /// </summary>
+    protected long lastSearchStartTimestamp;
+
+    /// <summary>
+    /// Number of seconds elapsed since the last search was started.
+    /// </summary>
+    protected double SecondsSinceLastSearchStart => Stopwatch.GetElapsedTime(lastSearchStartTimestamp).TotalSeconds;
 
 
     /// <summary>
@@ -132,6 +145,7 @@ namespace Ceres.Chess.GameEngines
       // Officially start timing now.
       TimingStats stats = new TimingStats();
       lastSearchStartTime = DateTime.Now;
+      lastSearchStartTimestamp = Stopwatch.GetTimestamp();
       GameEngineSearchResult result;
       using (new TimingBlock(stats, TimingBlock.LoggingType.None))
       {

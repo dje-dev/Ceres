@@ -15,6 +15,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 
 using Ceres.Base.DataTypes;
@@ -623,7 +624,7 @@ public static partial class PrincipalRevaluation
   {
     ArgumentNullException.ThrowIfNull(manager);
 
-    DateTime startTime = DateTime.Now;
+    long startTimestamp = Stopwatch.GetTimestamp();
     GNode root = manager.Engine.SearchRootNode;
     PrincipalRevaluationResult result = new();
 
@@ -969,7 +970,7 @@ public static partial class PrincipalRevaluation
       result.RootMoves.Add(rm);
     }
 
-    result.ElapsedSecs = (DateTime.Now - startTime).TotalSeconds;
+    result.ElapsedSecs = Stopwatch.GetElapsedTime(startTimestamp).TotalSeconds;
     UpdateStatsAndMaybeDump(result);
     return result;
   }

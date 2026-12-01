@@ -416,8 +416,11 @@ public partial class MCGSEngine
 
 
 
-  DateTime? lastCallbackTime;
-  DateTime firstCallbackTime;
+  // Monotonic timestamps (rather than wall clock times) so that callback pacing
+  // is unaffected by any change in the system clock during a search.
+  // A value of 0 indicates no callback has yet been considered.
+  private long lastCallbackTimestamp;
+  private long firstCallbackTimestamp;
 
   // High-performance tick counter variables for fast bypass logic
   private long lastTickCheck = 0;
@@ -431,19 +434,18 @@ public partial class MCGSEngine
     {
       lastTickCheck = currentTicks;
 
-      // Now do the expensive DateTime logic (only ~every 10ms)
-      DateTime now = DateTime.Now;
-      if (lastCallbackTime == null)
+      if (lastCallbackTimestamp == 0)
       {
-        firstCallbackTime = now;
-        lastCallbackTime = now;
+        firstCallbackTimestamp = currentTicks;
+        lastCallbackTimestamp = currentTicks;
       }
 
-      float INTERVAL_SECONDS_CALLBACK = (now - firstCallbackTime).TotalSeconds > 10 ? 0.25f : 0.5f;
-      if ((now - lastCallbackTime.Value).TotalSeconds > INTERVAL_SECONDS_CALLBACK)
+      double secsSinceFirstCallback = Stopwatch.GetElapsedTime(firstCallbackTimestamp, currentTicks).TotalSeconds;
+      float INTERVAL_SECONDS_CALLBACK = secsSinceFirstCallback > 10 ? 0.25f : 0.5f;
+      if (Stopwatch.GetElapsedTime(lastCallbackTimestamp, currentTicks).TotalSeconds > INTERVAL_SECONDS_CALLBACK)
       {
         Manager.ProgressCallback?.Invoke(Manager);
-        lastCallbackTime = now;
+        lastCallbackTimestamp = currentTicks;
       }
     }
   }
