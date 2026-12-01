@@ -550,7 +550,24 @@ public record ParamsSelect
 
   private const float MAX_PLY_AWAY = 255;
 
-  private const float UNITS_PER_PLY = V_PROVEN_DELTA / MAX_PLY_AWAY;
+  // The ply-to-mate penalty is confined to the LOWER HALF of one delta, so that it can never
+  // push a proven value down into (or onto the boundary of) the band beneath it. Resulting bands:
+  //    ordinary value head output       magnitudes lie in [0.000, 1.000]
+  //    proven non-checkmate (tablebase) magnitudes lie in [1.005, 1.010]
+  //    proven checkmate                 magnitudes lie in [1.015, 1.020]
+  // Without the cap, a mate 255 ply away encodes as exactly 1.01 (indistinguishable from an
+  // immediate tablebase win) and a tablebase win 255 ply away as exactly 1.00 (indistinguishable
+  // from a value head output of 1.0), breaking the classification tests below.
+  private const float MAX_PLY_PENALTY = V_PROVEN_DELTA / 2;
+
+  private const float UNITS_PER_PLY = MAX_PLY_PENALTY / MAX_PLY_AWAY;
+
+  // Classification thresholds, deliberately placed in the middle of the gaps between the bands
+  // above rather than on a band edge. Comparisons against them are inclusive, so they hold for
+  // every representable ply distance and also tolerate the FP16 quantization applied when a
+  // proven WinP/LossP is stored on a node (FP16 resolution near 1.0 is approximately 0.001).
+  private const float V_MIN_PROVEN = 1.0f + (V_PROVEN_DELTA / 4);          // 1.0025
+  private const float V_MIN_CHECKMATE = 1.0f + (1.25f * V_PROVEN_DELTA);  // 1.0125
 
   static float VPenaltyForPlyToMate(int plyDistanceToMate)
   {
@@ -571,12 +588,26 @@ public record ParamsSelect
     return WinPForProvenWin(plyDistanceToMate, isImmediateCheckmate);
   }
 
-  public static bool VIsForcedResult(float v) => MathF.Abs(v) > 1.0f;
+  /// <summary>
+  /// Returns if a value represents a proven win or loss (actual checkmate or tablebase result).
+  /// </summary>
+  public static bool VIsForcedResult(float v) => MathF.Abs(v) >= V_MIN_PROVEN;
 
-  public static bool VIsForcedWin(float v) => v > 1.00f;
-  public static bool VIsForcedLoss(float v) => v < -1.00f;
+  /// <summary>
+  /// Returns if a value represents a proven win (actual checkmate or tablebase win).
+  /// </summary>
+  public static bool VIsForcedWin(float v) => v >= V_MIN_PROVEN;
 
-  public static bool VIsCheckmate(float v) => v < -V_PROVEN_WIN_LOSS_IMMEDIATE_NON_CHECKMATE;
+  /// <summary>
+  /// Returns if a value represents a proven loss (actual checkmate or tablebase loss).
+  /// </summary>
+  public static bool VIsForcedLoss(float v) => v <= -V_MIN_PROVEN;
+
+  /// <summary>
+  /// Returns if a value represents an actual checkmate (as opposed to a tablebase loss)
+  /// against the side to move.
+  /// </summary>
+  public static bool VIsCheckmate(float v) => v <= -V_MIN_CHECKMATE;
 
   #endregion
 

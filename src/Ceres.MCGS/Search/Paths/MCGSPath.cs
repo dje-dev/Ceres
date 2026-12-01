@@ -1007,7 +1007,18 @@ public partial class MCGSPath : IEquatable<MCGSPath>, IComparable<MCGSPath>
     {
       if (MGMoveGen.IsInCheck(in childPos, childPos.BlackToMove))// TODO: is there a flag set already by the GenerateMoves above?
       {
-        return (GameResult.Checkmate, -1, 0, false, false);
+        // Encode with the proven-checkmate magnitude (slightly beyond 1.0, and beyond the
+        // magnitude used for tablebase wins) rather than a bare -1. A bare -1 is numerically
+        // indistinguishable from a value head output of -1, so none of the ParamsSelect
+        // VIsForcedResult/VIsForcedWin/VIsForcedLoss/VIsCheckmate tests would fire for an
+        // actual mate, a tablebase win (magnitude approximately 1.01) would outrank being
+        // mated, and a mate in one at the root would have to clear the best-move
+        // visit-fraction gate rather than simply being played.
+        // The ply distance used is the depth of this mated leaf below the search root (the
+        // path currently extends only to its parent, hence one more ply), which makes
+        // shorter mates preferred when these values are backed up.
+        float lossP = ParamsSelect.LossPForProvenLoss(NumVisitsInPath + 1, isImmediateCheckmate: true);
+        return (GameResult.Checkmate, -lossP, 0, false, false);
       }
       else
       {
@@ -1055,7 +1066,7 @@ public partial class MCGSPath : IEquatable<MCGSPath>, IComparable<MCGSPath>
   /// </summary>
   /// <param name="childPos">The position to evaluate.</param>
   /// <param name="childMoves">Legal moves from the position.</param>
-  /// <param name="v">Output: the value (1.0 for win).</param>
+  /// <param name="v">Output: the proven win value (magnitude slightly above 1.0).</param>
   /// <param name="d">Output: the draw probability (0.0 for decisive).</param>
   /// <returns>True if a winning capture into tablebase was found.</returns>
   private bool TryGetTablebasePly1Termination(in MGPosition childPos, MGMoveList childMoves, out float v, out float d)
@@ -1098,11 +1109,18 @@ public partial class MCGSPath : IEquatable<MCGSPath>, IComparable<MCGSPath>
       SelectTerminationInfo tbInfo = new();
       bool found = evaluatorTB.Lookup(this, capturePos.ToPosition, ref tbInfo);
 
-      if (found && tbInfo.V < 0)
+      // Require a PROVEN tablebase loss for the opponent. A plain "tbInfo.V < 0" test also
+      // accepts a blessed loss (scored at only -EvaluatorSyzygy.BLESSED_WIN_LOSS_MAGNITUDE,
+      // about -0.05, and reported as GameResult.Draw) - a theoretical loss salvaged into a
+      // draw by the 50 move rule, for which claiming a proven win would be flatly wrong.
+      if (found && tbInfo.GameResult == GameResult.Checkmate && ParamsSelect.VIsForcedLoss(tbInfo.V))
       {
         // Opponent loses after this capture, meaning we have a winning move.
-        // Return win from our perspective.
-        v = 1.0f;
+        // Return a win from our perspective, using the proven (non-checkmate) win encoding so
+        // that the ParamsSelect proven-result tests recognize it; a bare 1.0 would not be
+        // distinguishable from an ordinary value head output. One extra ply is added for the
+        // capture move leading into the tablebase position.
+        v = ParamsSelect.WinPForProvenWin(NumVisitsInPath + 2, isImmediateCheckmate: false);
         d = 0.0f;
         return true;
       }

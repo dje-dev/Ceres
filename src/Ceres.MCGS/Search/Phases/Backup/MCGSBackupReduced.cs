@@ -20,6 +20,7 @@ using System.Threading;
 using Ceres.Base.DataTypes;
 using Ceres.MCGS.Graphs.GEdges;
 using Ceres.MCGS.Graphs.GNodes;
+using Ceres.MCGS.Search.Params;
 using Ceres.MCGS.Search.Paths;
 using Ceres.MCGS.Search.Strategies;
 
@@ -165,7 +166,11 @@ public partial class MCGSBackup
           // child of the edge processed next). Captured before ANY mutation of parentNode.
           double parentDBeforeUpdate = parentNode.D;
 
-          if (!haveProcessedLeaf && visitEdge.N > 0 && visitEdge.Q <= -1)
+          // N.B. the proven-loss test must use the ParamsSelect predicate (and not a bare
+          //      "Q <= -1"), so that the single definition of the proven-value encoding is
+          //      honored: a value head output can legitimately be exactly -1.0 without
+          //      anything having been proven.
+          if (!haveProcessedLeaf && visitEdge.N > 0 && ParamsSelect.VIsForcedLoss((float)visitEdge.Q))
           {
             if (!parentNode.CheckmateKnownToExistAmongChildren) // only do first time
             {
