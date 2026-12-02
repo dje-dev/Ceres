@@ -1449,7 +1449,7 @@ public class MCGSSelect
       // Revisit a terminal edge --> repeat terminal eval, end descent.
       TerminatePathAndAddToSet(path, pathsSet, MCGSPathTerminationReason.TerminalEdge,
                                numVisitsRemaining, numVisitsThisChild, childPosInfo.childPositionHash96,
-                               childPosInfo.wasIrreversibleMove, childVisitCounts, childIndex, false,
+                               childPosInfo.wasIrreversibleMove, childVisitCounts, childIndex,
                                childPosInfo.moveMG);
       return;
     }
@@ -1469,7 +1469,7 @@ public class MCGSSelect
       // Revisit a terminal --> repeat terminal eval, end descent.
       TerminatePathAndAddToSet(path, pathsSet, MCGSPathTerminationReason.Terminal,
                               numVisitsRemaining, numVisitsThisChild, childPosInfo.childPositionHash96,
-                              childPosInfo.wasIrreversibleMove, childVisitCounts, childIndex, false,
+                              childPosInfo.wasIrreversibleMove, childVisitCounts, childIndex,
                               childPosInfo.moveMG);
     }
     else if (childPosInfo.isDrawByRepetitionInCoalesceMode || childPosInfo.isRule50DrawInCoalesceMode)
@@ -1480,7 +1480,7 @@ public class MCGSSelect
       // position-keyed edge or node.
       TerminatePathAndAddToSet(path, pathsSet, MCGSPathTerminationReason.DrawByRepetitionInCoalesceMode,
                               numVisitsRemaining, numVisitsThisChild, childPosInfo.childPositionHash96,
-                              childPosInfo.wasIrreversibleMove, childVisitCounts, childIndex, true,
+                              childPosInfo.wasIrreversibleMove, childVisitCounts, childIndex,
                               childPosInfo.moveMG);
     }
     else if (IsTranspositionSufficientN(graphEnabled, transpositionStopMinSupportRatio,
@@ -1492,7 +1492,7 @@ public class MCGSSelect
       //  Revisit transposition node with sufficient visits --> extract evaluation, end descent.
       TerminatePathAndAddToSet(path, pathsSet, MCGSPathTerminationReason.TranspositionLinkNodeSufficientN,
                               numVisitsRemaining, numVisitsThisChild, childPosInfo.childPositionHash96,
-                              childPosInfo.wasIrreversibleMove, childVisitCounts, childIndex, false,
+                              childPosInfo.wasIrreversibleMove, childVisitCounts, childIndex,
                               childPosInfo.moveMG);
     }
     else
@@ -1594,7 +1594,7 @@ public class MCGSSelect
     DoNonTerminalUnexpandedChild(iterator, path, pathsSet, parentNode, childIndex,
                                  ref childPosInfo, ref childMoves,
                                  childVisitCounts, numVisitsThisChild,
-                                 childPosInfo.isDrawByRepetitionInCoalesceMode, numVisitsRemaining,
+                                 numVisitsRemaining,
                                  graphEnabled, transpositionStopMinSupportRatio,
                                  scaleRedescentByChildVolatility,
                                  redescentStochasticProbability,
@@ -1653,7 +1653,6 @@ public class MCGSSelect
                                             GNode parentNode, int childIndex,
                                             ref ChildPositionInfo childPosInfo, ref MGMoveList childMoves,
                                             Span<short> childVisitCounts, int numVisitsThisChild,
-                                            bool isDrawByRepetitionInCoalesceMode,
                                             int numVisitsRemaining, bool graphEnabled,
                                             float transpositionStopMinSupportRatio,
                                             bool scaleRedescentByChildVolatility,
@@ -1688,12 +1687,45 @@ public class MCGSSelect
       return;
     }
 
-    if (childPosInfo.isDrawByRepetitionInCoalesceMode)
+    // Path-local draws (repetition, or a rule-50 draw converted to this flag by
+    // ProcessUnexpandedChild) are recorded against THIS path's visit only, never on the
+    // position-keyed edge or node, because other paths through this board-coalesced node
+    // need not be draws. The child node is then left out of the backup entirely, so when the
+    // board is also new to the graph the node just created - the canonical (position-keyed)
+    // node for that board - is registered with no NN evaluation ever scheduled for it.
+    //
+    // That is safe for a REPETITION duplicate: the repeated board is in this path's history
+    // or in the game's prehistory, so every path to it in this game is likewise a draw and
+    // none ever needs its evaluation. Keeping the unevaluated placeholder there is the exact
+    // behavior (draws back up 0, no NN evaluation spent).
+    //
+    // It is NOT safe for a rule-50 draw, which is reached on a board no path has visited
+    // before and which other (shorter-clock) paths reach as an ordinary position: such a
+    // visit finds N == 0 and !IsEvaluated, concludes from CalcUnvisitedLeafMethod that an
+    // evaluation must be in flight along some other parent edge, piggybacks on it and aborts
+    // when it never arrives. Since the node is in the position dictionary it is never created
+    // (and hence never evaluated) again, so the board becomes permanently unvisitable - in
+    // this search and, via graph reuse, in later ones. Cf. the same hazard avoided in
+    // TranspositionAutoExtension, which verifies an evaluation source exists BEFORE creating.
+    //
+    // So in that one case fall through to the ordinary creation path below, which schedules
+    // the NN evaluation (or copies transposition values). Two costs, both accepted:
+    //   - THIS path backs up the node's evaluated value rather than the draw, an error of one
+    //     visit which the next visit through this (now expanded) edge corrects, where
+    //     ProcessExpandedChild's path-local draw test fires instead;
+    //   - the node's V and policy are evaluated with the clock at >= 100, the most draw-biased
+    //     input possible. That is the same class of inaccuracy as any node first reached at
+    //     clock 91-99 (which IsStandaloneHastableEligible already keeps out of the standalone
+    //     table for just this reason), not a new one.
+    if (childPosInfo.isDrawByRepetitionInCoalesceMode
+     && (!wasCreated || childPosInfo.positionDuplicate))
     {
       if (wasCreated)
       {
-        // A new node was created that the draw by repetition edge connects to.
-        // However child node will remain unvisited (N=0, V and Q = NaN).
+        // Repetition duplicate on a board new to the graph (it is in the prehistory, not in
+        // the search): the node deliberately remains unvisited and unevaluated (N = 0,
+        // V and Q = NaN), per the above. Consumers of such placeholders: MCGSBackupReduced
+        // (QChild substitution), MCGSIterator.Probe, GraphRewriter (N/Q normalization).
         childEdge.ChildNode.NodeRef.SetQNaN();
       }
 
@@ -1704,11 +1736,16 @@ public class MCGSSelect
       return;
     }
 
+    // Any draw flag surviving to here is the newly created rule-50 case handled as an ordinary
+    // creation (see above). Clear it so nothing downstream records a draw this path is not
+    // backing up; the code below therefore never sees the flag set.
+    childPosInfo.isDrawByRepetitionInCoalesceMode = false;
+
     // Create a new visit entry in the path for this child.
     ref MCGSPathVisit newVisit = ref AddVisitFromChildPosInfo(path, parentNode, childIndex,
                                                               ref childPosInfo, numVisitsThisChild);
 
-    if (wasCollision && !isDrawByRepetitionInCoalesceMode)
+    if (wasCollision)
     {
       path.TerminationReason = MCGSPathTerminationReason.PiggybackPendingNNEval;
       newVisit.ParentChildEdge = childEdge;
@@ -1733,7 +1770,7 @@ public class MCGSSelect
     {
       DoNewlyCreatedNode(path, pathsSet, childEdge, childNode, standaloneTranspositionNode,
                          ref newVisit.MovesList, ref childPosInfo, childMoves, childVisitCounts, childIndex,
-                         numVisitsThisChild, numVisitsRemaining, isDrawByRepetitionInCoalesceMode);
+                         numVisitsThisChild, numVisitsRemaining);
     }
     else
     {
@@ -1765,8 +1802,7 @@ public class MCGSSelect
                                      GNode childNode, GNode standaloneTranspositionNode,
                                      ref MGMoveList movesList, ref ChildPositionInfo childPosInfo, MGMoveList childMoves,
                                      Span<short> childVisitCounts, int childIndex,
-                                     int numVisitsThisChild, int numVisitsRemaining,
-                                     bool isDrawByRepetitionInCoalesceMode)
+                                     int numVisitsThisChild, int numVisitsRemaining)
   {
     // childMoves arrives as the shared thread-local scratch but is retained below (assigned
     // into the path visit's MovesList, later read by NN batch assembly). Make the copy immediately
@@ -1775,9 +1811,10 @@ public class MCGSSelect
     // allocation; the snapshot is consumed within this batch and not referenced after its backup.
     childMoves = pathsSet.ParentIterator.AllocatedMoveListSnapshot(childMoves);
 
-    Debug.Assert(!(isDrawByRepetitionInCoalesceMode && childNode.Terminal.IsTerminal()));
-
-    int numToAccept = (childNode.Terminal.IsTerminal() || isDrawByRepetitionInCoalesceMode) ? numVisitsThisChild : 1;
+    // N.B. A path-local coalesce-mode draw never reaches here: it either terminated in
+    //      DoNonTerminalUnexpandedChild (existing node) or had its flag cleared there (newly
+    //      created rule-50 board, handled as an ordinary creation accepting a single visit).
+    int numToAccept = childNode.Terminal.IsTerminal() ? numVisitsThisChild : 1;
 
     if (!childPosInfo.positionDuplicate
      && !standaloneTranspositionNode.IsNull
@@ -1923,7 +1960,6 @@ public class MCGSSelect
                                        int numVisitsRemaining, int numVisitsThisChild,
                                        PosHash96 childPositionHash96, bool wasIrreversibleMove,
                                        Span<short> childVisitCounts, int childIndex,
-                                       bool isDrawByRepetitionInCoalesceMode,
                                        MGMove moveMG)
   {
     path.TerminationReason = terminationReason;

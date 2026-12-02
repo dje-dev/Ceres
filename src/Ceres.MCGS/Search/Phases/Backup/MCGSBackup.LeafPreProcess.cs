@@ -144,8 +144,13 @@ public partial class MCGSBackup
 
       case MCGSPathTerminationReason.DrawByRepetitionInCoalesceMode:
         Debug.Assert(Engine.Manager.ParamsSearch.PathTranspositionMode == Params.PathMode.PositionEquivalence);
-        Debug.Assert(leafNode.N > 0 || FP16.IsNaN(leafNode.WinP));
         // No impact on child node, the draw by repetition is associated with edge only.
+        // Deliberately NO assertion about the child node's state: all three are legitimate.
+        // It may be an unevaluated placeholder (N == 0, WinP NaN - a prehistory repetition
+        // whose board is new to the graph), already installed (N > 0), or evaluated but not
+        // yet installed (N == 0 with WinP set) when the path that created it IN THIS BATCH
+        // has not yet run its own leaf update - this loop may run in parallel over paths
+        // (same timing window as documented in the AlreadyNNEvaluated case above).
         break;
 
       case MCGSPathTerminationReason.TranspositionLinkNodeSufficientN:
