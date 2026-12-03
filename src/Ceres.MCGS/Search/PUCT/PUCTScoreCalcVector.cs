@@ -566,14 +566,15 @@ This changes selection behavior even when ACTION_ENABLED is not defined and adds
 
       float _vQ;
       float _vLossContrib = vNInFlight[i] * virtualLossMultiplierF;
-      if (nPlusNInFlight > 0)
+      if (vN[i] > 0)
       {
         _vQ = (_vLossContrib - vW[i]) / nPlusNInFlight;
       }
       else
       {
+        // Unvisited: in-flight visits may lower Q below the FPU but never raise it (see ComputeScoresSIMD).
         float thisQWhenNoChildren = qWhenNoChildrenPerChild != null ? qWhenNoChildrenPerChild[i] : qWhenNoChildrenF;
-        _vQ = thisQWhenNoChildren + _vLossContrib;
+        _vQ = vNInFlight[i] > 0 ? MathF.Min(thisQWhenNoChildren, virtualLossMultiplierF) : thisQWhenNoChildren;
       }
 
       // [Experimental action blending, superseded by FPUType.ActionHead mode]
@@ -648,10 +649,19 @@ This changes selection behavior even when ACTION_ENABLED is not defined and adds
     Vector<float> vDenominator = Vector<float>.One + denominator;
     Vector<float> vU = vUNumerator / vDenominator;
 
-    Vector<float> vQWithChildren = (vLossContrib - vW) / vNPlusNInFlight;
-    Vector<float> vQWithoutChildren = vQWhenNoChildren + vLossContrib;
-    Vector<int> maskNoChildren = Vector.GreaterThan(vNPlusNInFlight, Vector<float>.Zero);
-    Vector<float> vQ = Vector.ConditionalSelect(maskNoChildren, vQWithChildren, vQWithoutChildren);
+    // Visited children (N > 0): each in-flight visit counts as having returned the virtual loss value.
+    Vector<float> vQVisited = (vLossContrib - vW) / vNPlusNInFlight;
+
+    // Unvisited children (N == 0): Q is the FPU, which in-flight visits may lower to the virtual
+    // loss value but never raise. Relative virtual loss (parent Q plus a small negative offset)
+    // often lies above the FPU of a low-policy child, so substituting it outright would raise the
+    // score of a leaf already awaiting evaluation and attract further (purely wasted) visits to it.
+    Vector<float> vQUnvisitedInFlight = Vector.Min(vQWhenNoChildren, vVirtualLossMultiplier);
+    Vector<int> maskInFlight = Vector.GreaterThan(vNInFlight, Vector<float>.Zero);
+    Vector<float> vQUnvisited = Vector.ConditionalSelect(maskInFlight, vQUnvisitedInFlight, vQWhenNoChildren);
+
+    Vector<int> maskVisited = Vector.GreaterThan(vN, Vector<float>.Zero);
+    Vector<float> vQ = Vector.ConditionalSelect(maskVisited, vQVisited, vQUnvisited);
 
     Vector<float> vScore = vU + vQ;
     return vScore;
@@ -698,10 +708,16 @@ This changes selection behavior even when ACTION_ENABLED is not defined and adds
     Vector<float> vDenominator = Vector<float>.One + denominator;
     Vector<float> vU = vUNumerator / vDenominator;
 
-    Vector<float> vQWithChildren = (vLossContrib - vW) / vNPlusNInFlight;
-    Vector<float> vQWithoutChildren = vQWhenNoChildren + vLossContrib;
-    Vector<int> maskNoChildren = Vector.GreaterThan(vNPlusNInFlight, Vector<float>.Zero);
-    Vector<float> vQ = Vector.ConditionalSelect(maskNoChildren, vQWithChildren, vQWithoutChildren);
+    // Q for visited and unvisited children: see ComputeScoresSIMD (in-flight visits never
+    // raise an unvisited child above its FPU).
+    Vector<float> vQVisited = (vLossContrib - vW) / vNPlusNInFlight;
+
+    Vector<float> vQUnvisitedInFlight = Vector.Min(vQWhenNoChildren, vVirtualLossMultiplier);
+    Vector<int> maskInFlight = Vector.GreaterThan(vNInFlight, Vector<float>.Zero);
+    Vector<float> vQUnvisited = Vector.ConditionalSelect(maskInFlight, vQUnvisitedInFlight, vQWhenNoChildren);
+
+    Vector<int> maskVisited = Vector.GreaterThan(vN, Vector<float>.Zero);
+    Vector<float> vQ = Vector.ConditionalSelect(maskVisited, vQVisited, vQUnvisited);
 
     Vector<float> vScore = vU * vUMultiplier + vQ + vScoreBonus;
     return vScore;
