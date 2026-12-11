@@ -509,9 +509,23 @@ public partial class MCGSPath : IEquatable<MCGSPath>, IComparable<MCGSPath>
                                                : ref slots[PendingResumptionNextSlotToUse.Value];
 
 
-  public bool HashFoundInHistoryOrPrehistory(PosHash64 matchHashValue)
+  /// <summary>
+  /// Returns if the position is a draw-eligible repetition of a position
+  /// in this path, the search root, or the positions before the search root.
+  ///
+  /// Additionally reports if the position was seen exactly once
+  /// among the positions strictly before the search root (spine or prehistory).
+  /// Such a position is not draw-eligible (so false is returned) but is nevertheless
+  /// a repetition for purposes of the neural network repetition plane
+  /// (LC0 sets the plane whenever the position occurred earlier in the game).
+  /// </summary>
+  /// <param name="matchHashValue"></param>
+  /// <param name="seenOncePreRoot">true only if the return value is false and exactly one pre-root occurrence exists</param>
+  /// <returns></returns>
+  public bool HashFoundInHistoryOrPrehistory(PosHash64 matchHashValue, out bool seenOncePreRoot)
   {
     bool haveSeenRepetition = false;
+    seenOncePreRoot = false;
 
     // Process all visits in the composite path.
     foreach (MCGSPathVisitMember visitPair in PathVisitsLeafToRoot)
@@ -540,8 +554,13 @@ public partial class MCGSPath : IEquatable<MCGSPath>, IComparable<MCGSPath>
       return true;
     }
 
-    return HashFoundInGraphRootPathOrPrehistory(Engine.Graph, Engine.SearchRootPathFromGraphRoot,
-                                                matchHashValue, ref haveSeenRepetition);
+    bool found = HashFoundInGraphRootPathOrPrehistory(Engine.Graph, Engine.SearchRootPathFromGraphRoot,
+                                                      matchHashValue, ref haveSeenRepetition);
+
+    // The search root was already excluded above, so haveSeenRepetition
+    // reflects only positions strictly before the search root.
+    seenOncePreRoot = !found && haveSeenRepetition;
+    return found;
   }
 
 
@@ -1001,7 +1020,8 @@ public partial class MCGSPath : IEquatable<MCGSPath>, IComparable<MCGSPath>
     CalcPathTerminationFromUnexpandedLeaf(int minRepetitionCountForDraw,
                                          in MGPosition childPos,
                                          MGMoveList childMoves,
-                                         bool possiblyUseTablebase)
+                                         bool possiblyUseTablebase,
+                                         bool repetitionIsDrawEligible)
   {
     if (childMoves.NumMovesUsed == 0)
     {
@@ -1034,8 +1054,11 @@ public partial class MCGSPath : IEquatable<MCGSPath>, IComparable<MCGSPath>
     {
       return (GameResult.Draw, 0, 1, false, true);
     }
-    else if (childPos.RepetitionCount >= minRepetitionCountForDraw)
+    else if (repetitionIsDrawEligible && childPos.RepetitionCount >= minRepetitionCountForDraw)
     {
+      // N.B. repetitionIsDrawEligible is tested separately because RepetitionCount is also
+      //      set for a position seen only once before the search root, which sets the
+      //      neural network repetition plane but is not a draw.
       return (GameResult.Draw, 0, 1, true, false);
     }
     else if (possiblyUseTablebase && childPos.PieceCount <= Engine.Manager.evaluatorTB?.MaxCardinality)

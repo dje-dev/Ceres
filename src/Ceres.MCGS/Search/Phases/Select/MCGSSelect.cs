@@ -1413,10 +1413,18 @@ public class MCGSSelect
     // the mode keeps this correct should SINGLE_DICTIONARY_POSITION_MODE ever be turned back off.
 
     // Update repetition count in position (including considering prehistory)
-    info.positionDuplicate = path.HashFoundInHistoryOrPrehistory(info.childPositionHash64);
+    info.positionDuplicate = path.HashFoundInHistoryOrPrehistory(info.childPositionHash64, out bool seenOncePreRoot);
     info.isDrawByRepetitionInCoalesceMode = info.positionDuplicate && path.PathMode == PathMode.PositionEquivalence;
     info.isRule50DrawInCoalesceMode = info.childPos.Rule50Count >= 100 && path.PathMode == PathMode.PositionEquivalence;
-    info.childPos.RepetitionCount = (byte)(info.positionDuplicate ? 1 : 0);
+
+    // N.B. positionDuplicate means "draw-eligible repetition" (under FIX_DRP_NEEDS_3_BEFORE_ROOT a
+    //      single match against a position before the search root does not qualify). The repetition
+    //      flag on the position is a different thing: it drives the neural network repetition plane,
+    //      which LC0 (and the spine/prehistory positions sharing the same network input) set whenever
+    //      the position occurred earlier in the game at all. The flag follows that convention;
+    //      the draw decision continues to use positionDuplicate only.
+    bool repetitionFlag = info.positionDuplicate || seenOncePreRoot;
+    info.childPos.RepetitionCount = (byte)(repetitionFlag ? 1 : 0);
 
     return info;
   }
@@ -1567,7 +1575,8 @@ public class MCGSSelect
     // Determine if game result can be immediately determined (various mate and draw conditions).
     const bool possiblyUseTablebase = true;
     (GameResult result, float v, float d, bool wasDrawByRepetition, bool wasDrawByRule50) resultInfo =
-      path.CalcPathTerminationFromUnexpandedLeaf(minRepetitionCountForDraw, in childPosInfo.childPos, childMoves, possiblyUseTablebase);
+      path.CalcPathTerminationFromUnexpandedLeaf(minRepetitionCountForDraw, in childPosInfo.childPos, childMoves, possiblyUseTablebase,
+                                                 repetitionIsDrawEligible: childPosInfo.positionDuplicate);
 
     // Rule-50 draws are history-sensitive in exactly the way repetition draws are: the clock
     // is a property of the path that reached this board, not of the board itself. In coalesce

@@ -266,8 +266,11 @@ internal static class TranspositionAutoExtension
 
       // Repetition check against our full history; the path's leaf visit IS n1,
       // so this covers n1 and all ancestors plus spine/prehistory.
-      bool positionDuplicate = path.HashFoundInHistoryOrPrehistory(n2Hash64);
-      n2Pos.RepetitionCount = (byte)(positionDuplicate ? 1 : 0);
+      // As in ComputeChildPositionInfo, the repetition flag (neural network repetition plane) is
+      // also set for a position seen exactly once before the search root, which is not a draw.
+      bool positionDuplicate = path.HashFoundInHistoryOrPrehistory(n2Hash64, out bool seenOncePreRoot);
+      bool repetitionFlag = positionDuplicate || seenOncePreRoot;
+      n2Pos.RepetitionCount = (byte)(repetitionFlag ? 1 : 0);
 
       // Generate into this class's own reusable scratch list (no allocation): n2Moves is
       // fully consumed before return (terminality check and node initialization only read it,
@@ -279,7 +282,8 @@ internal static class TranspositionAutoExtension
       MGMoveList n2Moves = n2MovesScratch;
       int minRepetitionCountForDraw = paramsSearch.TwofoldDrawEnabled ? 1 : 2;
       (GameResult result, float v, float d, bool wasDrawByRepetition, bool wasDrawByRule50) resultInfo =
-        path.CalcPathTerminationFromUnexpandedLeaf(minRepetitionCountForDraw, in n2Pos, n2Moves, possiblyUseTablebase: true);
+        path.CalcPathTerminationFromUnexpandedLeaf(minRepetitionCountForDraw, in n2Pos, n2Moves, possiblyUseTablebase: true,
+                                                   repetitionIsDrawEligible: positionDuplicate);
 
       MCGSSelectBackupStrategyBase strategy = engine.Strategy;
       // N.B. n1's SiblingsQ/SiblingsQFrac may have been pre-installed at creation by the
