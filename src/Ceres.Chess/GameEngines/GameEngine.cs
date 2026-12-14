@@ -131,34 +131,41 @@ namespace Ceres.Chess.GameEngines
 
       inSearch = true;
 
-      // Possibly reset game state.
-      if (ResetGameAlwaysBeforeSearch)
+      try
       {
-         ResetGame(); 
+        // Possibly reset game state.
+        if (ResetGameAlwaysBeforeSearch)
+        {
+          ResetGame();
+        }
+
+        // Execute any preparation which should not be counted against thinking time
+        // For example, Stockfish can require hundreds of milliseconds to process "ucinewgame"
+        // which is used to reset state/hash table when the tree reuse option is enabled.
+        DoSearchPrepare();
+
+        // Officially start timing now.
+        TimingStats stats = new TimingStats();
+        lastSearchStartTime = DateTime.Now;
+        lastSearchStartTimestamp = Stopwatch.GetTimestamp();
+        GameEngineSearchResult result;
+        using (new TimingBlock(stats, TimingBlock.LoggingType.None))
+        {
+          result = DoSearch(curPositionAndMoves, searchLimit, gameMoveHistory, callback, verbose);
+        }
+
+        CumulativeSearchTimeSeconds += (float)stats.ElapsedTimeSecs;
+        CumulativeNodes += result.FinalN;
+
+        result.TimingStats = stats;
+
+        return result;
       }
-
-      // Execute any preparation which should not be counted against thinking time
-      // For example, Stockfish can require hundreds of milliseconds to process "ucinewgame"
-      // which is used to reset state/hash table when the tree reuse option is enabled.
-      DoSearchPrepare();
-
-      // Officially start timing now.
-      TimingStats stats = new TimingStats();
-      lastSearchStartTime = DateTime.Now;
-      lastSearchStartTimestamp = Stopwatch.GetTimestamp();
-      GameEngineSearchResult result;
-      using (new TimingBlock(stats, TimingBlock.LoggingType.None))
+      finally
       {
-        result = DoSearch(curPositionAndMoves, searchLimit, gameMoveHistory, callback, verbose);
+        // Always clear the flag (even if search threw) so the engine remains usable.
+        inSearch = false;
       }
-
-      CumulativeSearchTimeSeconds += (float)stats.ElapsedTimeSecs;
-      CumulativeNodes += result.FinalN;
-
-      result.TimingStats = stats;
-
-      inSearch = false;
-      return result;
     }
 
     /// <summary>
