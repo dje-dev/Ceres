@@ -2566,7 +2566,9 @@ namespace Ceres.Chess.TBBackends.Fathom
         }
 
         scores[i] = (short)v;
-        if (results.IsEmpty)
+
+        // Fill in the per-move result when the caller supplied a buffer (C Fathom: "if (results != NULL)").
+        if (!results.IsEmpty)
         {
           uint res = 0;
           if (success == 0)
@@ -2603,9 +2605,10 @@ namespace Ceres.Chess.TBBackends.Fathom
         }
       }
 
-      if (results.IsEmpty)
+      // Terminate the per-move results (C Fathom: "if (results != NULL) results[j] = TB_RESULT_FAILED").
+      if (!results.IsEmpty && j < results.Length)
       {
-        results[j++] = TB_RESULT_FAILED;
+        results[j] = TB_RESULT_FAILED;
       }
 
       score = dtz;
