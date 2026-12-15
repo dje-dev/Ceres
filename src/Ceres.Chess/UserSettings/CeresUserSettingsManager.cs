@@ -65,6 +65,15 @@ namespace Ceres.Chess.UserSettings
     /// </summary>
     public static bool DefaultConfigFileExists => File.Exists(DefaultCeresConfigFileName);
 
+    /// <summary>
+    /// Returns if settings have already been loaded (from any file).
+    ///
+    /// Together with DefaultConfigFileExists this tells an optional consumer whether reading
+    /// Settings is safe: the Settings getter terminates the process when no settings are loaded
+    /// and no default file exists.
+    /// </summary>
+    public static bool IsLoaded => settings != null;
+
 
     /// <summary>
     /// Current Ceres user settings.
