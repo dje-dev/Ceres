@@ -728,7 +728,7 @@ public record ParamsSearch
   /// Default amount of time subtracted from time allotments (see MoveOverheadSeconds)
   /// when the game is played under a short time control.
   /// </summary>
-  public const float MOVE_OVERHEAD_SECONDS_SHORT_TIME_CONTROL = 0.25f;
+  public const float MOVE_OVERHEAD_SECONDS_SHORT_TIME_CONTROL = 0.20f; // same as LC0 default for comparability
 
   /// <summary>
   /// Starting time control value (seconds) below which a game is considered to be played

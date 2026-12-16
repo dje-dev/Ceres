@@ -402,8 +402,7 @@ namespace Ceres.MCTS.Params
     /// Amount of time subtracted from time allotments to 
     /// compensate for lag or various unpredictable latencies.
     /// </summary>
-    public float MoveOverheadSeconds = 0.25f;
-
+    public float MoveOverheadSeconds = 0.20f; // same as LC0 default for comparability
 
     /// <summary>
     /// Optional flag that can be defined by developers for ad-hoc testing.
