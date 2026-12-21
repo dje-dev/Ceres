@@ -2897,6 +2897,35 @@ public static unsafe class GraphRewriter
 
 
   /// <summary>
+  /// Returns the running (multiset) hash over the positions of the current reversible run which
+  /// precede the graph root, i.e. excluding the root position itself.
+  ///
+  /// This is the value with which the root must be seeded in the breadth-first rebuild of the
+  /// position+sequence dictionary below, because that traversal keeps for every node the hash
+  /// before the node and adds the node's own position when it expands the node's children
+  /// (HistoryHashes.RunningHashAtEnd already includes the root position).
+  /// </summary>
+  /// <param name="graph"></param>
+  /// <returns></returns>
+  static PosHash96MultisetRunning RunningHashBeforeRoot(Graph graph)
+  {
+    PositionWithHistoryHashes history = graph.Store.HistoryHashes;
+    int numPositions = history.PriorPositionsHashesRunning.Length;
+
+    if (numPositions < 2)
+    {
+      // The root is the first position of the history.
+      return history.IntialRunningHash;
+    }
+
+    // An irreversible move into the root starts a new run (as in PositionWithHistoryHashes).
+    return history.MoveAfterPositionWasIrreversible[numPositions - 2]
+      ? default
+      : history.PriorPositionsHashesRunning[numPositions - 2];
+  }
+
+
+  /// <summary>
   /// Rebuilds the position+sequence transposition dictionary via BFS from root.
   /// Positions are computed incrementally (parent + move) instead of via CalcPosition(),
   /// which also allows proper detection of irreversible moves to reset the running hash.
@@ -2914,7 +2943,7 @@ public static unsafe class GraphRewriter
     MGPosition rootPos = rootNode.CalcPosition();
     positionsPtr[GraphStore.ROOT_NODE_INDEX] = rootPos;
 
-    PosHash96MultisetRunning rootRunningHash = graph.Store.HistoryHashes.RunningHashAtEnd;
+    PosHash96MultisetRunning rootRunningHash = RunningHashBeforeRoot(graph);
     runningHashesPtr[GraphStore.ROOT_NODE_INDEX] = rootRunningHash;
 
     // Register root node's finalized hash.
@@ -2948,7 +2977,7 @@ public static unsafe class GraphRewriter
     MGPosition rootPos = rootNode.CalcPosition();
     positions[GraphStore.ROOT_NODE_INDEX] = rootPos;
 
-    PosHash96MultisetRunning rootRunningHash = graph.Store.HistoryHashes.RunningHashAtEnd;
+    PosHash96MultisetRunning rootRunningHash = RunningHashBeforeRoot(graph);
     runningHashes[GraphStore.ROOT_NODE_INDEX] = rootRunningHash;
 
     PosHash96 rootHash96 = MGPositionHashing.Hash96(in rootPos);
