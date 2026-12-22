@@ -1715,42 +1715,81 @@ public class NNEvaluatorTensorRT : NNEvaluator
       FillInputLC0(new Memory<Half>(inputHalfBuffer, 0, numPos * inputElementsPerPosition));
     }
 
-    if (deviceGate != null)
+    // If possible upload the batch before waiting for the device. Enter then returns as soon as the batch was
+    // launched, possibly by the thread of the other evaluator at the moment its own batch was complete, and the
+    // device is released before the last results are extracted. Neither leaves the device idle.
+    DeviceExecutionGate gate = deviceGate as DeviceExecutionGate;
+    bool sendBytes = useByteInputs && NetType != ONNXNetExecutor.NetTypeEnum.LC0;
+    if (gate != null && (sendBytes ? pool.TryPrepare(squareByteBuffer, numPos) : pool.TryPrepare(inputHalfBuffer, numPos)))
     {
-      Monitor.Enter(deviceGate);
-    }
-    tracker?.EnterBackend();
-    try
-    {
-      if (lc0PreconvertedForGate)
+      gate.Enter(cachedLaunchPrepared ??= LaunchPrepared);
+      holdsDevice = true;
+      try
       {
-        // LC0 with exclusive gate: input already converted above, outside the gate.
-        pool.ProcessWithHandler(inputHalfBuffer, numPos, handler);
+        if (sendBytes)
+        {
+          pool.CompletePrepared(squareByteBuffer, handler, cachedReleaseDevice ??= ReleaseDevice);
+        }
+        else
+        {
+          pool.CompletePrepared(inputHalfBuffer, handler, cachedReleaseDevice ??= ReleaseDevice);
+        }
       }
-      else if (NetType == ONNXNetExecutor.NetTypeEnum.LC0)
+      finally
       {
-        // LC0: convert the 112-plane input directly into the pinned input buffer via
-        // FillInputLC0 (no managed staging buffer + redundant copy). handlerBatch was set above.
-        // inputHalfBuffer is passed only as scratch for the rare multi-sub-batch fallback.
-        pool.ProcessWithHandlerDirect(numPos, cachedFillInputLC0 ??= FillInputLC0, handler, inputHalfBuffer);
-      }
-      else if (useByteInputs)
-      {
-        // TPG byte path
-        pool.ProcessBytesWithHandler(squareByteBuffer, numPos, handler);
-      }
-      else
-      {
-        // TPG half path (input already converted into inputHalfBuffer above)
-        pool.ProcessWithHandler(inputHalfBuffer, numPos, handler);
+        if (holdsDevice)
+        {
+          ReleaseDevice();
+        }
       }
     }
-    finally
+    else
     {
-      tracker?.ExitBackend();
-      if (deviceGate != null)
+      if (gate != null)
       {
-        Monitor.Exit(deviceGate);
+        gate.Enter(null);
+      }
+      else if (deviceGate != null)
+      {
+        Monitor.Enter(deviceGate);
+      }
+      tracker?.EnterBackend();
+      try
+      {
+        if (lc0PreconvertedForGate)
+        {
+          // LC0 with exclusive gate: input already converted above, outside the gate.
+          pool.ProcessWithHandler(inputHalfBuffer, numPos, handler);
+        }
+        else if (NetType == ONNXNetExecutor.NetTypeEnum.LC0)
+        {
+          // LC0: convert the 112-plane input directly into the pinned input buffer via
+          // FillInputLC0 (no managed staging buffer + redundant copy). handlerBatch was set above.
+          // inputHalfBuffer is passed only as scratch for the rare multi-sub-batch fallback.
+          pool.ProcessWithHandlerDirect(numPos, cachedFillInputLC0 ??= FillInputLC0, handler, inputHalfBuffer);
+        }
+        else if (useByteInputs)
+        {
+          // TPG byte path
+          pool.ProcessBytesWithHandler(squareByteBuffer, numPos, handler);
+        }
+        else
+        {
+          // TPG half path (input already converted into inputHalfBuffer above)
+          pool.ProcessWithHandler(inputHalfBuffer, numPos, handler);
+        }
+      }
+      finally
+      {
+        tracker?.ExitBackend();
+        if (gate != null)
+        {
+          gate.Exit();
+        }
+        else if (deviceGate != null)
+        {
+          Monitor.Exit(deviceGate);
+        }
       }
     }
 
@@ -1813,6 +1852,25 @@ public class NNEvaluatorTensorRT : NNEvaluator
   }
 
 
+  // Use of the device by a prepared batch (see ProcessBatchWithPool).
+  private bool holdsDevice;
+  private Action cachedLaunchPrepared;
+  private Action cachedReleaseDevice;
+
+  private void LaunchPrepared()
+  {
+    pool.LaunchPrepared();
+    BackendTimeTracker?.EnterBackend();
+  }
+
+  private void ReleaseDevice()
+  {
+    holdsDevice = false;
+    BackendTimeTracker?.ExitBackend();
+    ((DeviceExecutionGate)DeviceExclusiveExecutionLock).Exit();
+  }
+
+
   // Per-call state for the cached output handler (set before each pool call).
   private SubBatchOutputHandler cachedHandler;
   private IEncodedPositionBatchFlat handlerBatch;
@@ -1821,7 +1879,10 @@ public class NNEvaluatorTensorRT : NNEvaluator
   // representation directly into the destination Memory<Half> supplied by the engine pool
   // (the pinned input buffer for single-engine batches). Uses handlerBatch, set per call.
   private Action<Memory<Half>> cachedFillInputLC0;
-  private void FillInputLC0(Memory<Half> dest) => handlerBatch.ConvertValuesToFlatFromPlanes(dest, false, true);
+  // N.B. scale50MoveCounter must be false: LC0-format nets expect the raw rule-50 ply count in plane 109
+  //      (as LC0 itself and Ceres's ONNX Runtime LC0 path supply). Dividing by 99 here made the net
+  //      effectively blind to the 50-move counter (e.g. ncz nets apply their own *0.01 internally).
+  private void FillInputLC0(Memory<Half> dest) => handlerBatch.ConvertValuesToFlatFromPlanes(dest, false, false);
 
   /// <summary>
   /// Output handler invoked (possibly concurrently across GPU worker threads) for each

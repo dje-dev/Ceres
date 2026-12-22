@@ -763,6 +763,7 @@ public sealed class MultiGPUEnginePool : IDisposable
       // Pass the sizes the timings were measured at along with the timings; the pool maps them
       // onto its engines by batch size (it holds them in descending order) and throws on mismatch.
       pools[g].SetExecutionTimes(sizesPerGPU[g], executionTimesPerGPU[g]);
+      pools[g].SelectSubBatchCompute();
     }
 
     // Run batch size optimization if enabled. Skipped for shared pools: their engine sizes are
@@ -1354,6 +1355,37 @@ public sealed class MultiGPUEnginePool : IDisposable
     fillInput(new Memory<Half>(fallbackBuffer, 0, needed));
     ProcessWithHandler(fallbackBuffer, totalPositions, handler);
   }
+
+
+  // Pool which holds the batch prepared by TryPrepare.
+  private EnginePool preparedPool;
+
+  /// <summary>
+  /// Prepares a batch which will run on a single GPU (see EnginePool.TryPrepare).
+  /// Returns false if the batch has to be processed in the ordinary way.
+  /// </summary>
+  public bool TryPrepare<TInput>(TInput[] input, int totalPositions) where TInput : unmanaged
+  {
+    if (!ShouldUseSingleGPU(totalPositions))
+    {
+      return false;
+    }
+
+    preparedPool = pools[SelectSingleGPUIndex(totalPositions, rotate: true)];
+    preparedPool.MarkNewBatch();
+    return preparedPool.TryPrepare(input, totalPositions);
+  }
+
+  /// <summary>
+  /// Launches the prepared batch. May be called by any thread.
+  /// </summary>
+  public void LaunchPrepared() => preparedPool.LaunchPrepared();
+
+  /// <summary>
+  /// Completes the prepared batch. The action is called when the work on the GPU is complete.
+  /// </summary>
+  public void CompletePrepared<TInput>(TInput[] input, SubBatchOutputHandler handler, Action deviceDone) where TInput : unmanaged
+    => preparedPool.CompletePrepared(input, handler, deviceDone);
 
 
   /// <summary>

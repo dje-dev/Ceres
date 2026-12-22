@@ -79,7 +79,7 @@ public partial class NNEvaluatorSet : IDisposable
   /// Harmless (never contended) when only Evaluator0 exists (e.g. DualEvaluators false).
   /// EvaluatorSecondary is intentionally excluded (as with BackendTimeTracker).
   /// </summary>
-  public readonly object DeviceExclusiveExecutionLock = new();
+  public readonly DeviceExecutionGate DeviceExclusiveExecutionLock = new();
 
   #region Internal data
 

@@ -17,6 +17,7 @@ using System;
 using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Threading;
 
@@ -66,6 +67,25 @@ public sealed class EnginePool : IDisposable
   /// Set false to restore the lockstep schedule (see ProcessSubBatchesPipelined).
   /// </summary>
   public static bool ROLLING_SUBBATCH_PIPELINE = true;
+
+  /// <summary>
+  /// If true, each pool measures (once, after the engine timings) whether plans with several sub-batches
+  /// run faster with one sub-batch computing at a time than with two, and uses the faster method.
+  /// Set false to always compute sub-batches concurrently.
+  /// </summary>
+  public static bool ALLOW_SERIAL_SUBBATCH_COMPUTE = true;
+
+  /// <summary>
+  /// Waits expected to be at most this long (in milliseconds) spin instead of blocking. A blocking wait adds
+  /// the wakeup latency of the operating system to every sub-batch (about 1 ms on an NVIDIA GB10), which is
+  /// a large part of a short sub-batch but negligible for a long one.
+  /// </summary>
+  public static float MAX_SPIN_WAIT_MS = 30;
+
+  /// <summary>
+  /// If sub-batches of a plan compute one at a time (see SelectSubBatchCompute).
+  /// </summary>
+  public bool SerialSubBatchCompute { get; private set; } = false;
 
 
   private readonly TensorRT trt;
@@ -875,7 +895,7 @@ public sealed class EnginePool : IDisposable
       int outputElements = ComputeAlignedOutputSize(outputPositions);
       long outputBytes = (long)outputElements * sizeof(ushort);
       engine.CopyFromGPUOnStreamAsync(STREAM_COMPUTE_A, streamBuffers[0].PinnedOutput, streamBuffers[0].GpuOutput, outputBytes);
-      engine.SyncStream(STREAM_COMPUTE_A, count);
+      SyncSubBatch(engine, STREAM_COMPUTE_A, count, engineIndex);
 
       handler(globalPositionOffset + start, count, outputPositions, streamBuffers[0].PinnedOutput, outputElements);
       return;
@@ -959,7 +979,7 @@ public sealed class EnginePool : IDisposable
       int outputElements = ComputeAlignedOutputSize(outputPositions);
       long outputBytes = (long)outputElements * sizeof(ushort);
       engine.CopyFromGPUOnStreamAsync(STREAM_COMPUTE_A, streamBuffers[0].PinnedOutput, streamBuffers[0].GpuOutput, outputBytes);
-      engine.SyncStream(STREAM_COMPUTE_A, count);
+      SyncSubBatch(engine, STREAM_COMPUTE_A, count, engineIndex);
 
       handler(globalPositionOffset + start, count, outputPositions, streamBuffers[0].PinnedOutput, outputElements);
       return;
@@ -999,6 +1019,12 @@ public sealed class EnginePool : IDisposable
     Span<int> groupOutputPositions = stackalloc int[NUM_COMPUTE_STREAMS];
     Span<int> groupOutputElements = stackalloc int[NUM_COMPUTE_STREAMS];
 
+    if (SerialSubBatchCompute && !anyDynamicInPlan)
+    {
+      ProcessSubBatchesSerialCompute(input, handler, globalPositionOffset, inputElementOffset);
+      return;
+    }
+
     if (ROLLING_SUBBATCH_PIPELINE && !anyDynamicInPlan && NUM_COMPUTE_STREAMS > 1)
     {
       // Prime the pipeline with one sub-batch per stream.
@@ -1012,11 +1038,11 @@ public sealed class EnginePool : IDisposable
       {
         int streamSlot = i % NUM_COMPUTE_STREAMS;
         int streamId = COMPUTE_STREAM_IDS[streamSlot];
-        (int start, int count, TensorRTEngine engine, _, _, _) = cachedBatchPlan[i];
+        (int start, int count, TensorRTEngine engine, _, _, int engineIndex) = cachedBatchPlan[i];
 
         // Waits for this sub-batch only: the sub-batch that reuses this stream is not issued
         // until after the handler below has released these buffers.
-        engine.SyncStream(streamId, count);
+        SyncSubBatch(engine, streamId, count, engineIndex);
 
         handler(globalPositionOffset + start, count, groupOutputPositions[streamSlot],
                 streamBuffers[streamSlot].PinnedOutput, groupOutputElements[streamSlot]);
@@ -1102,14 +1128,233 @@ public sealed class EnginePool : IDisposable
       {
         int batchIdx = groupStart + s;
         int streamId = COMPUTE_STREAM_IDS[s];
-        (int start, int count, TensorRTEngine engine, _, _, _) = cachedBatchPlan[batchIdx];
+        (int start, int count, TensorRTEngine engine, _, _, int engineIndex) = cachedBatchPlan[batchIdx];
 
-        engine.SyncStream(streamId, count);
+        SyncSubBatch(engine, streamId, count, engineIndex);
 
         handler(globalPositionOffset + start, count, groupOutputPositions[s],
                 streamBuffers[s].PinnedOutput, groupOutputElements[s]);
       }
     }
+  }
+
+
+  /// <summary>
+  /// Waits until the work queued for a sub-batch on the specified stream is complete.
+  /// </summary>
+  private void SyncSubBatch(TensorRTEngine engine, int streamId, int count, int engineIndex)
+  {
+    // The native layer decides between spinning and blocking by the number of positions (it spins up to 64).
+    // What matters is the duration of the wait, so if that is known to be short pass a count which spins.
+    bool shortWait = executionTimesByEngineIndex != null && executionTimesByEngineIndex[engineIndex] <= MAX_SPIN_WAIT_MS;
+    engine.SyncStream(streamId, shortWait ? 1 : count);
+  }
+
+
+  /// <summary>
+  /// Times a representative plan with concurrent and with serial compute and selects the faster method.
+  /// Which one wins depends on the GPU (cache size, number of SMs) and on the size of the net.
+  /// Must be called after SetExecutionTimes.
+  /// </summary>
+  public void SelectSubBatchCompute()
+  {
+    SerialSubBatchCompute = false;
+    if (!ALLOW_SERIAL_SUBBATCH_COMPUTE || NUM_COMPUTE_STREAMS != 2
+     || mode != EnginePoolMode.Exact || executionTimesByEngineIndex == null)
+    {
+      return;
+    }
+
+    // Large batches are mostly split into the engine size with the best throughput.
+    int best = 0;
+    for (int i = 1; i < engineBatchSizes.Length; i++)
+    {
+      if (executionTimesByEngineIndex[i] / engineBatchSizes[i] < executionTimesByEngineIndex[best] / engineBatchSizes[best])
+      {
+        best = i;
+      }
+    }
+
+    const int NUM_SUBBATCHES = 4;
+    const int ITERATIONS = 5;
+    int numPositions = NUM_SUBBATCHES * engineBatchSizes[best];
+    byte[] inputBytes = useByteInputs ? new byte[numPositions * InputElementsPerPosition] : null;
+    Half[] inputHalfs = useByteInputs ? null : new Half[numPositions * InputElementsPerPosition];
+
+    // Imitate the time needed to handle real results. Some drivers (WDDM on Windows) may not start launched
+    // work before the next wait. Serial compute would then leave the GPU idle while results are handled,
+    // and this comparison has to notice that.
+    const double HANDLER_MICROSECONDS_PER_POSITION = 6;
+    SubBatchOutputHandler imitatedHandler = static (_, positionCount, _, _, _) =>
+    {
+      long handlerStartTime = Stopwatch.GetTimestamp();
+      while (Stopwatch.GetElapsedTime(handlerStartTime).TotalMicroseconds < positionCount * HANDLER_MICROSECONDS_PER_POSITION)
+      {
+      }
+    };
+
+    // Alternate between the methods so that any disturbance affects both, and compare the median times
+    // (concurrent compute varies a lot, so its best time would flatter it).
+    double[] concurrentTimes = new double[ITERATIONS];
+    double[] serialTimes = new double[ITERATIONS];
+    for (int i = 0; i < 2 * ITERATIONS; i++)
+    {
+      SerialSubBatchCompute = i % 2 == 1;
+      long startTime = Stopwatch.GetTimestamp();
+      if (useByteInputs)
+      {
+        ProcessBytesWithHandler(inputBytes, numPositions, imitatedHandler);
+      }
+      else
+      {
+        ProcessWithHandler(inputHalfs, numPositions, imitatedHandler);
+      }
+      (SerialSubBatchCompute ? serialTimes : concurrentTimes)[i / 2] = Stopwatch.GetElapsedTime(startTime).TotalMilliseconds;
+    }
+
+    Array.Sort(concurrentTimes);
+    Array.Sort(serialTimes);
+    double concurrentMs = concurrentTimes[ITERATIONS / 2];
+    double serialMs = serialTimes[ITERATIONS / 2];
+    SerialSubBatchCompute = serialMs < concurrentMs;
+    Console.WriteLine($"DEVICE {deviceId} sub-batch compute: {(SerialSubBatchCompute ? "serial" : "concurrent")} "
+                    + $"({numPositions} positions: concurrent {concurrentMs:F1} ms, serial {serialMs:F1} ms)");
+  }
+
+
+  /// <summary>
+  /// Runs the sub-batches of a static plan so that only one of them is computing on the GPU at any time.
+  ///
+  /// Two sub-batches computing concurrently can take longer than one after the other (measured on an NVIDIA
+  /// GB10), most likely because they evict each other's activations from the GPU's cache. Here the next
+  /// sub-batch is uploaded early but launched only once the previous one is complete - and before the
+  /// previous results are handled, so that the handler (CPU work) overlaps with compute and the GPU is
+  /// idle only for the launch latency:
+  ///
+  ///   GPU       |compute b0      |compute b1      |compute b2 ...
+  ///   this CPU   upload b1        handle b0, upload b2   handle b1, upload b3 ...
+  /// </summary>
+  private unsafe void ProcessSubBatchesSerialCompute<TInput>(TInput[] input, SubBatchOutputHandler handler,
+                                                             int globalPositionOffset, int inputElementOffset)
+      where TInput : unmanaged
+  {
+    UploadStaticSubBatch(input, inputElementOffset, 0, 0);
+    LaunchStaticSubBatch(0, 0);
+    if (cachedBatchPlan.Count > 1)
+    {
+      UploadStaticSubBatch(input, inputElementOffset, 1, 1);
+    }
+    CompleteSerialCompute(input, handler, globalPositionOffset, inputElementOffset, null);
+  }
+
+
+  /// <summary>
+  /// Runs a batch whose first sub-batch was launched and whose second one (if any) was uploaded.
+  /// The optional action is called when the work on the GPU is complete, before the last results are handled.
+  /// </summary>
+  private void CompleteSerialCompute<TInput>(TInput[] input, SubBatchOutputHandler handler,
+                                             int globalPositionOffset, int inputElementOffset, Action deviceDone)
+      where TInput : unmanaged
+  {
+    int batchCount = cachedBatchPlan.Count;
+    for (int i = 0; i < batchCount; i++)
+    {
+      int slot = i % 2;
+      (int start, int count, TensorRTEngine engine, int engineBatchSize, _, int engineIndex) = cachedBatchPlan[i];
+      SyncSubBatch(engine, COMPUTE_STREAM_IDS[slot], count, engineIndex);
+
+      if (i + 1 < batchCount)
+      {
+        LaunchStaticSubBatch(i + 1, 1 - slot);
+      }
+      else
+      {
+        deviceDone?.Invoke();
+      }
+
+      handler(globalPositionOffset + start, count, engineBatchSize,
+              streamBuffers[slot].PinnedOutput, ComputeAlignedOutputSize(engineBatchSize));
+
+      // The buffers of this slot are free again.
+      if (i + 2 < batchCount)
+      {
+        UploadStaticSubBatch(input, inputElementOffset, i + 2, slot);
+      }
+    }
+  }
+
+
+  /// <summary>
+  /// Plans a batch and uploads its first sub-batches without computing anything yet, so that
+  /// LaunchPrepared can start it without delay and CompletePrepared can finish it.
+  /// Returns false (having done nothing) if the plan does not support this.
+  /// </summary>
+  internal bool TryPrepare<TInput>(TInput[] input, int totalPositions) where TInput : unmanaged
+  {
+    ComputeBatchPlan(totalPositions);
+    if (cachedBatchPlan.Count == 0 || (cachedBatchPlan.Count > 1 && !SerialSubBatchCompute))
+    {
+      return false;
+    }
+    foreach (var subBatch in cachedBatchPlan)
+    {
+      if (subBatch.useDynamic)
+      {
+        return false;
+      }
+    }
+
+    UploadStaticSubBatch(input, 0, 0, 0);
+    if (cachedBatchPlan.Count > 1)
+    {
+      UploadStaticSubBatch(input, 0, 1, 1);
+    }
+    return true;
+  }
+
+
+  /// <summary>
+  /// Launches the first sub-batch of a prepared batch. May be called by any thread.
+  /// </summary>
+  internal void LaunchPrepared() => LaunchStaticSubBatch(0, 0);
+
+
+  /// <summary>
+  /// Runs the rest of a prepared and launched batch. The action is called when the work on the GPU is complete.
+  /// </summary>
+  internal void CompletePrepared<TInput>(TInput[] input, SubBatchOutputHandler handler, Action deviceDone) where TInput : unmanaged
+    => CompleteSerialCompute(input, handler, 0, 0, deviceDone);
+
+
+  /// <summary>
+  /// Copies the input of one sub-batch into the pinned buffer of a slot and starts its transfer to the GPU.
+  /// </summary>
+  private unsafe void UploadStaticSubBatch<TInput>(TInput[] input, int inputElementOffset, int batchIdx, int streamSlot)
+      where TInput : unmanaged
+  {
+    (int start, int count, TensorRTEngine engine, _, _, _) = cachedBatchPlan[batchIdx];
+    int inputBytes = count * InputElementsPerPosition * sizeof(TInput);
+
+    fixed (TInput* srcPtr = input)
+    {
+      Buffer.MemoryCopy(srcPtr + inputElementOffset + start * InputElementsPerPosition,
+                        (void*)streamBuffers[streamSlot].PinnedInput, inputBytes, inputBytes);
+    }
+    engine.CopyToGPUOnStreamAsync(COMPUTE_STREAM_IDS[streamSlot], streamBuffers[streamSlot].GpuInput,
+                                  streamBuffers[streamSlot].PinnedInput, inputBytes);
+  }
+
+
+  /// <summary>
+  /// Starts compute and the transfer of results back to the host for a sub-batch which was already uploaded.
+  /// </summary>
+  private void LaunchStaticSubBatch(int batchIdx, int streamSlot)
+  {
+    (_, _, TensorRTEngine engine, int engineBatchSize, _, _) = cachedBatchPlan[batchIdx];
+    int streamId = COMPUTE_STREAM_IDS[streamSlot];
+    engine.InferOnStreamWithGraphAsync(streamId, streamBuffers[streamSlot].GpuInput, streamBuffers[streamSlot].GpuOutput);
+    engine.CopyFromGPUOnStreamAsync(streamId, streamBuffers[streamSlot].PinnedOutput, streamBuffers[streamSlot].GpuOutput,
+                                    (long)ComputeAlignedOutputSize(engineBatchSize) * sizeof(ushort));
   }
 
 
