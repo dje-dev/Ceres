@@ -564,6 +564,11 @@ As a workaround, EvaluatorSygyzy will just return as if no hit.
     // Expected nodes added by this move's search (fresh graph => 0 initial nodes).
     long perMoveNodes = Math.Max(1, limit.EstNumSearchNodes(0, estimatedEPS));
 
+    if (MCGSParamsFixed.UseFlatTranspositionTable)
+    {
+      return (int)Math.Clamp(perMoveNodes, MCGSParamsFixed.DICTIONARY_SIZE_HINT_MIN, MCGSParamsFixed.FlatTableInitialCapacityMax);
+    }
+
     // The graph (and its dictionary) persists across the multiple moves that share a reused graph, so
     // anticipate some cross-move accumulation of distinct positions. Without reuse a single search adds
     // only modestly more positions than its final tree size.

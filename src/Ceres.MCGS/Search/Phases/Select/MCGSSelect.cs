@@ -182,6 +182,135 @@ public class MCGSSelect
   /// <param name="numAttemptedVisits"></param>
   public void ExtendPathsRecursively(MCGSIterator iterator, MCGSPath path, int numAttemptedVisits)
   {
+    if (!MCGSParamsFixed.InterleavedSelect)
+    {
+      ExtendPathOneLevel(iterator, path, numAttemptedVisits, null);
+      return;
+    }
+
+    DescentQueue queue = descentQueue ??= new DescentQueue();
+    Debug.Assert(queue.IsEmpty);
+    try
+    {
+      ExtendPathOneLevel(iterator, path, numAttemptedVisits, queue);
+      while (!queue.IsEmpty)
+      {
+        queue.PrefetchUpcoming();
+        DeferredSubPath next = queue.Dequeue();
+        ExtendPathOneLevel(iterator, next.SubPath, next.NumVisits, queue);
+      }
+    }
+    finally
+    {
+      queue.Clear(); // not already empty only in case of exception
+    }
+  }
+
+
+  /// <summary>
+  /// First in first out queue of descents to be continued by the current thread (see InterleavedSelect).
+  /// </summary>
+  private sealed class DescentQueue
+  {
+    DeferredSubPath[] items = new DeferredSubPath[256]; // circular, length always a power of 2
+    int numDequeued;
+    int numPrefetched;
+    int numEnqueued;
+
+    public bool IsEmpty => numDequeued == numEnqueued;
+
+    public void Enqueue(in DeferredSubPath item)
+    {
+      if (numEnqueued - numDequeued == items.Length)
+      {
+        DeferredSubPath[] larger = new DeferredSubPath[items.Length * 2];
+        for (int i = numDequeued; i != numEnqueued; i++)
+        {
+          larger[i & (larger.Length - 1)] = items[i & (items.Length - 1)];
+        }
+        items = larger;
+      }
+      items[numEnqueued++ & (items.Length - 1)] = item;
+    }
+
+    public DeferredSubPath Dequeue()
+    {
+      ref DeferredSubPath slot = ref items[numDequeued++ & (items.Length - 1)];
+      DeferredSubPath item = slot;
+      slot = default; // do not keep the path (and thus graph) reachable
+      return item;
+    }
+
+    /// <summary>
+    /// Prefetches the edges of nodes about to reach the front of the queue
+    /// (whose edge headers were already prefetched when they were enqueued).
+    /// </summary>
+    public void PrefetchUpcoming()
+    {
+      if (numPrefetched - numDequeued < 0)
+      {
+        numPrefetched = numDequeued;
+      }
+      while (numPrefetched != numEnqueued && numPrefetched - numDequeued <= MCGSParamsFixed.InterleavedSelectPrefetchDistance)
+      {
+        if (Prefetcher.IsPrefetchSupported)
+        {
+          PrefetchEdgeBlocks(items[numPrefetched & (items.Length - 1)].SubPath.LeafVisitRef.ParentChildEdge.ChildNode);
+        }
+        numPrefetched++;
+      }
+    }
+
+    public void Clear()
+    {
+      while (!IsEmpty)
+      {
+        Dequeue();
+      }
+      numDequeued = numPrefetched = numEnqueued = 0;
+    }
+  }
+
+  [ThreadStatic]
+  private static DescentQueue descentQueue;
+
+
+  /// <summary>
+  /// Issues prefetches for the edge blocks which will be read when children of the node are selected.
+  /// The node is not locked here, therefore (as in PrefetchChildEdgeHeaders)
+  /// nothing is done if the policy copy is still deferred or in progress.
+  /// </summary>
+  private static unsafe void PrefetchEdgeBlocks(GNode node)
+  {
+    const int MaxEdges = 6 * GEdgeStore.NUM_EDGES_PER_BLOCK;
+
+    EdgeHeaderBlockIndexOrNodeIndex headerBlock = node.NodeRef.edgeHeaderBlockIndexOrDeferredNode;
+    int numEdges = Math.Min((int)Volatile.Read(ref node.NodeRef.NumEdgesExpanded), MaxEdges);
+    if (headerBlock.IsNodeIndex || headerBlock.IsNull || numEdges == 0)
+    {
+      return;
+    }
+
+    GEdgeHeaderStruct* headers = node.Graph.EdgeHeadersBasePtr
+                               + GEdgeHeadersStore.NUM_EDGE_HEADERS_PER_BLOCK * headerBlock.BlockIndexIntoEdgeHeaderStore;
+    for (int i = 0; i < numEdges; i += GEdgeStore.NUM_EDGES_PER_BLOCK)
+    {
+      byte* block = (byte*)(node.Graph.EdgeBlocksBasePtr + headers[i].EdgeStoreBlockIndex);
+      Prefetcher.PrefetchLevel1(block);
+      if (i + 2 < numEdges)
+      {
+        Prefetcher.PrefetchLevel1(block + 64);
+      }
+    }
+  }
+
+
+  /// <summary>
+  /// Extends a path by selecting and processing the children of the node which it has reached. The resulting
+  /// further descents are added to the queue or, if none was specified, performed immediately (recursively).
+  /// </summary>
+  private void ExtendPathOneLevel(MCGSIterator iterator, MCGSPath path, int numAttemptedVisits, DescentQueue queue)
+  {
     Debug.Assert(numAttemptedVisits > 0);
 
     GNode parentNode;
@@ -218,9 +347,10 @@ public class MCGSSelect
       parentNode.ReleaseLock();
     }
 
-    DispatchDeferredSubPaths(iterator, deferredSubPaths);
+    DispatchDeferredSubPaths(iterator, deferredSubPaths, queue);
 
-    MCGSParamsFixed.Assert(path.TerminationReason != MCGSPathTerminationReason.NotYetTerminated, "NotYetTerminated");
+    // (If descents were queued then the path may legitimately remain unterminated until they are performed.)
+    MCGSParamsFixed.Assert(queue != null || path.TerminationReason != MCGSPathTerminationReason.NotYetTerminated, "NotYetTerminated");
   }
 
 
@@ -1212,6 +1342,13 @@ public class MCGSSelect
       (EncodedMove move, GEdge childEdge, GNode childNode) = GetChildMoveAndEdge(parentNode, childIndex, isExpanded);
       ChildPositionInfo childPosInfo = ComputeChildPositionInfo(path, in parentPosMG, move, graphEnabled);
 
+      if (!isExpanded
+       && MCGSParamsFixed.PrefetchTranspositionTable
+       && Prefetcher.IsPrefetchSupported)
+      {
+        Engine.Graph.PrefetchTranspositionEntry(childPosInfo.childPositionHash64, in childPosInfo.childPos);
+      }
+
       if (isExpanded && childPosInfo.isDrawByRepetitionInCoalesceMode)
       {
         HandleDrawByRepetitionInCoalesceMode(path, pathsSet, childEdge, numVisitsRemaining,
@@ -1283,7 +1420,7 @@ public class MCGSSelect
   /// either synchronously or via the worker pool. Must be called only after the
   /// parent node's lock has been released. Returns the list to its pool.
   /// </summary>
-  private void DispatchDeferredSubPaths(MCGSIterator iterator, ListBounded<DeferredSubPath> deferredSubPaths)
+  private void DispatchDeferredSubPaths(MCGSIterator iterator, ListBounded<DeferredSubPath> deferredSubPaths, DescentQueue queue = null)
   {
     if (deferredSubPaths == null)
     {
@@ -1297,6 +1434,10 @@ public class MCGSSelect
         if (deferredSubPath.LaunchParallel)
         {
           Engine.GetWorkerPool(iterator.IteratorID).SubmitWorkItem(ExtendPathsHelper, new ExtendPathsWorkerInfo(this, iterator, deferredSubPath.SubPath, deferredSubPath.NumVisits));
+        }
+        else if (queue != null)
+        {
+          queue.Enqueue(in deferredSubPath);
         }
         else
         {
@@ -1448,7 +1589,7 @@ public class MCGSSelect
     ref MCGSPathVisit newVisit = ref AddVisitFromChildPosInfo(path, parentNode, childIndex,
                                                               ref childPosInfo, numVisitsThisChild);
     newVisit.ParentChildEdge = childEdge;
-    GNodeStruct.UpdateEdgeNInFlightForIterator(childEdge, path.IteratorID, numVisitsThisChild);
+    GNodeStruct.UpdateEdgeNInFlightParentLocked(childEdge, path.IteratorID, numVisitsThisChild);
 
     if (childEdge.Type.IsTerminal())
     {
@@ -1640,7 +1781,7 @@ public class MCGSSelect
     GEdge newEdge = path.Graph.AddNewTerminalEdge(parentNode, childIndex, resultInfo.v, resultInfo.d,
                                                    numVisitsThisChild, propagateAsDraw, historySensitiveDraw);
     newVisit.ParentChildEdge = newEdge;
-    GNodeStruct.UpdateEdgeNInFlightForIterator(newEdge, path.IteratorID, numVisitsThisChild);
+    GNodeStruct.UpdateEdgeNInFlightParentLocked(newEdge, path.IteratorID, numVisitsThisChild);
 
     path.TerminationReason = MCGSPathTerminationReason.TerminalEdge;
 
@@ -1762,7 +1903,7 @@ public class MCGSSelect
                                                childPosInfo.childPositionHash96, childPosInfo.wasIrreversibleMove,
                                                childPosInfo.moveMG);
       pathsSet.AddPath(newPath, 1);
-      GNodeStruct.UpdateEdgeNInFlightForIterator(childEdge, path.IteratorID, numVisitsThisChild);
+      GNodeStruct.UpdateEdgeNInFlightParentLocked(childEdge, path.IteratorID, numVisitsThisChild);
       childVisitCounts[childIndex] = 0;
       return;
     }
@@ -1900,7 +2041,7 @@ public class MCGSSelect
     pathsSet.AddPath(newPath, numToAccept);
     childVisitCounts[childIndex] = 0;
     movesList = childMoves;
-    GNodeStruct.UpdateEdgeNInFlightForIterator(childEdge, path.IteratorID, numVisitsThisChild);
+    GNodeStruct.UpdateEdgeNInFlightParentLocked(childEdge, path.IteratorID, numVisitsThisChild);
   }
 
 
@@ -1915,7 +2056,7 @@ public class MCGSSelect
                                    bool scaleRedescentByChildVolatility,
                                    float redescentStochasticProbability)
   {
-    GNodeStruct.UpdateEdgeNInFlightForIterator(childEdge, path.IteratorID, numVisitsThisChild);
+    GNodeStruct.UpdateEdgeNInFlightParentLocked(childEdge, path.IteratorID, numVisitsThisChild);
 
     if (childPosInfo.positionDuplicate
      && !haveWarnedDuplicate
@@ -2000,7 +2141,7 @@ public class MCGSSelect
     pathsSet.AddPath(newPath, numVisitsThisChild);
 
     childVisitCounts[childIndex] = 0;
-    GNodeStruct.UpdateEdgeNInFlightForIterator(childEdge, path.IteratorID, numVisitsThisChild);
+    GNodeStruct.UpdateEdgeNInFlightParentLocked(childEdge, path.IteratorID, numVisitsThisChild);
   }
 
 

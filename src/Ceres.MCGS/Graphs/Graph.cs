@@ -453,7 +453,7 @@ public unsafe partial class Graph : IDisposable
       transpositionPositionAndSequence = (GraphEnabled && !skipPosSeqDict)
         ? new ConcurrentDictionaryExtendible<PosHash96MultisetFinalized, int>(DICTIONARY_CONCURRENCY, dictionarySizeHint)
         : null;
-      transpositionsPosStandalone = new ConcurrentDictionaryExtendible<PosHash64WithMove50AndReps, GNodeIndexSetIndex>(DICTIONARY_CONCURRENCY, dictionarySizeHint);
+      transpositionsPosStandalone = NewStandaloneDictionary(dictionarySizeHint);
     }
 
     // Ensure NodeIndexSetStore is cached locally before we use it
@@ -468,6 +468,47 @@ public unsafe partial class Graph : IDisposable
     MGMoveList rootMoves = new MGMoveList();
     MGMoveGen.GenerateMoves(in initialPos, rootMoves);
     InitializeNodeForPos(GraphRootNode, true, in initialPos, rootMoves, hash64, rootHash96Finalized, out _);
+  }
+
+
+  /// <summary>
+  /// Returns a new (empty) standalone transposition dictionary suitable for use with this graph.
+  /// </summary>
+  /// <param name="sizeHint">expected number of entries</param>
+  /// <returns></returns>
+  internal IConcurrentDictionary<PosHash64WithMove50AndReps, GNodeIndexSetIndex> NewStandaloneDictionary(int sizeHint)
+  {
+    const int DictionaryConcurrency = 16;
+    return MCGSParamsFixed.UseFlatTranspositionTable
+      ? new ConcurrentDictionaryFlat<PosHash64WithMove50AndReps, GNodeIndexSetIndex>(sizeHint, 2L * Store.MaxNodes)
+      : new ConcurrentDictionaryExtendible<PosHash64WithMove50AndReps, GNodeIndexSetIndex>(DictionaryConcurrency, sizeHint);
+  }
+
+
+  /// <summary>
+  /// Issues a prefetch for the transposition table entry which will be consulted if a child
+  /// having the specified position is subsequently expanded (see AddEdgeToNewOrExistingNode).
+  /// </summary>
+  /// <param name="standaloneHash"></param>
+  /// <param name="position"></param>
+  internal void PrefetchTranspositionEntry(PosHash64 standaloneHash, in MGPosition position)
+  {
+    PrefetchTranspositionEntry(SINGLE_DICTIONARY_POSITION_MODE && Store.UsesPositionEquivalenceMode
+        ? MGPositionHashing.Hash64WithMove50AndRepsAdded(standaloneHash, 0, default)
+        : MGPositionHashing.Hash64WithMove50AndRepsAdded(standaloneHash, position.RepetitionCount, position.Move50Category));
+  }
+
+
+  /// <summary>
+  /// Issues a prefetch for the standalone transposition table entry with specified key.
+  /// </summary>
+  /// <param name="key"></param>
+  internal void PrefetchTranspositionEntry(PosHash64WithMove50AndReps key)
+  {
+    if (transpositionsPosStandalone is ConcurrentDictionaryFlat<PosHash64WithMove50AndReps, GNodeIndexSetIndex> flatDictionary)
+    {
+      Prefetcher.PrefetchLevel1ForWrite(flatDictionary.HomeAddress(key));
+    }
   }
 
 
@@ -2098,6 +2139,12 @@ public unsafe partial class Graph : IDisposable
         Store.Dispose();
         RewriterScratchBuffers?.Dispose();
         RewriterScratchBuffers = null;
+      }
+
+      if (disposing)
+      {
+        // Null if the dictionary was handed over to another graph (see GraphExtractor).
+        (transpositionsPosStandalone as IDisposable)?.Dispose();
       }
 
       // Set large fields to null

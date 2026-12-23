@@ -30,6 +30,7 @@ using Ceres.MCGS.Search.PathEvaluators;
 using Ceres.MCGS.Search.Phases;
 using Ceres.MCGS.Search.Phases.Evaluation;
 using Ceres.MCGS.Search.Strategies;
+using Ceres.MCGS.Utils;
 
 # endregion
 
@@ -431,6 +432,49 @@ public partial class MCGSPath : IEquatable<MCGSPath>, IComparable<MCGSPath>
   /// Returns reference to the last visit in the path.
   /// </summary>
   public ref MCGSPathVisit LeafVisitRef => ref slots[numSlotsUsed - 1];
+
+
+  /// <summary>
+  /// Maximum number of visits (nearest the leaf) covered by the prefetch methods below.
+  /// Visits further from the leaf are mostly shared with other paths and thus likely already in cache.
+  /// </summary>
+  const int MaxVisitsPrefetchedForBackup = 8;
+
+
+  /// <summary>
+  /// First stage of the prefetch done in advance of backing up this path: the slots of its own visits.
+  /// </summary>
+  internal unsafe void PrefetchSlotsForBackup()
+  {
+    int firstSlot = Math.Max(0, numSlotsUsed - MaxVisitsPrefetchedForBackup);
+    for (int i = numSlotsUsed - 1; i >= firstSlot; i--)
+    {
+      // Only used as a hint, thus harmless should the containing object ever be moved.
+      byte* slotAddress = (byte*)Unsafe.AsPointer(ref slots[i]);
+      Prefetcher.PrefetchLevel1(slotAddress);
+      Prefetcher.PrefetchLevel1(slotAddress + 64);
+      Prefetcher.PrefetchLevel1(slotAddress + 128);
+    }
+  }
+
+
+  /// <summary>
+  /// Second stage of the prefetch (once the slots have arrived):
+  /// the edges and nodes to be updated when backing up this path.
+  /// </summary>
+  internal unsafe void PrefetchGraphForBackup()
+  {
+    int firstSlot = Math.Max(0, numSlotsUsed - MaxVisitsPrefetchedForBackup);
+    for (int i = numSlotsUsed - 1; i >= firstSlot; i--)
+    {
+      ref readonly GEdge edge = ref slots[i].ParentChildEdge;
+      if (edge.edgeStructPtr != null)
+      {
+        Prefetcher.PrefetchLevel1ForWrite(edge.edgeStructPtr);
+        Prefetcher.PrefetchLevel1ForWrite(edge.ParentNode.nodePtr);
+      }
+    }
+  }
 
 
   /// <summary>

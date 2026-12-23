@@ -823,10 +823,16 @@ namespace Ceres.Chess.EncodedPositions
     /// <returns></returns>
     public (EncodedMove Move, float Probability) PolicyInfoAtIndex(int index)
     {
-      int moveIndex = Indices[index];
+      ushort moveIndex = Indices[index];
       if (moveIndex == SPECIAL_VALUE_SENTINEL_TERMINATOR)
       {
         return (default, 0);
+      }
+      else if (MoveIsSentinel(moveIndex))
+      {
+        // A random policy was requested. As in the other methods retrieving moves,
+        // this is indicated by the special value being the raw value of the move.
+        return (new EncodedMove(moveIndex), float.NaN);
       }
       else
       {

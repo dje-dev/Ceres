@@ -461,6 +461,20 @@ public class GameEngineCeresMCGSInProcess : GameEngine
 
   static readonly Lock logFileWriteObj = new();
 
+  /// <summary>
+  /// Optional graph (e.g. restored by GraphSnapshot.Load) which the next search is to continue.
+  /// </summary>
+  Graph graphForNextSearch;
+
+  /// <summary>
+  /// Supplies a graph (typically restored from a GraphSnapshot) to be continued by the next search,
+  /// in place of the graph from the prior search (which will be disposed). The engine takes ownership.
+  /// The usual reuse rules apply: the graph is used only if the position searched is reachable from
+  /// its root along the same history, and is subject to the memory policy of GraphReuseManager.
+  /// </summary>
+  /// <param name="graph"></param>
+  public void SetGraphForNextSearch(Graph graph) => graphForNextSearch = graph;
+
 
 
 
@@ -1041,6 +1055,12 @@ public class GameEngineCeresMCGSInProcess : GameEngine
                                                 MGMove forcedMove)
   {
     Graph reuseGraph = Search?.Manager.Engine.Graph;
+    if (graphForNextSearch != null)
+    {
+      reuseGraph?.Dispose();
+      reuseGraph = graphForNextSearch;
+      graphForNextSearch = null;
+    }
 
     Search?.Manager.Dispose();
     Search = new MCGSSearch(infoLogger);

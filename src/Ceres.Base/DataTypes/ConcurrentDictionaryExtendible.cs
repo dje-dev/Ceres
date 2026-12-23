@@ -442,19 +442,27 @@ public class ConcurrentDictionaryExtendible<TKey, TValue> : IConcurrentDictionar
     // Update directory entries that should now point to the sibling.
     // These are entries where bit 'oldLocalDepth' is set in the index,
     // and the lower 'oldLocalDepth' bits match this bucket.
-    Bucket[] dir = Volatile.Read(ref directory);
-    int dirLen = dir.Length;
-    int lowMask = (1 << oldLocalDepth) - 1;
-    int bucketLowBits = hashCode & lowMask;
-
-    // The sibling's low bits have the split bit set.
-    int siblingLowBits = bucketLowBits | splitBit;
-
-    // Step through all directory entries matching the sibling pattern.
-    int step = 1 << newLocalDepth;
-    for (int i = siblingLowBits; i < dirLen; i += step)
+    //
+    // N.B. This must exclude a concurrent doubling of the directory (triggered by the split of some
+    //      other bucket). Otherwise the doubling may copy these entries before they are updated here
+    //      and then publish a directory in which the sibling does not appear, silently losing all
+    //      entries which were moved to it.
+    lock (directoryLock)
     {
-      dir[i] = sibling;
+      Bucket[] dir = directory;
+      int dirLen = dir.Length;
+      int lowMask = (1 << oldLocalDepth) - 1;
+      int bucketLowBits = hashCode & lowMask;
+
+      // The sibling's low bits have the split bit set.
+      int siblingLowBits = bucketLowBits | splitBit;
+
+      // Step through all directory entries matching the sibling pattern.
+      int step = 1 << newLocalDepth;
+      for (int i = siblingLowBits; i < dirLen; i += step)
+      {
+        dir[i] = sibling;
+      }
     }
   }
 

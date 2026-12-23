@@ -350,8 +350,16 @@ namespace Ceres.Chess.NNEvaluators.Remote
   /// Uses the single-shot ZSTD_compress/ZSTD_decompress functions
   /// for lower overhead than the streaming API.
   /// </summary>
-  internal static class ZstdBlockCompress
+  public static class ZstdBlockCompress
   {
+    static readonly Lazy<bool> isAvailable = new(() => NativeLibrary.TryLoad("libzstd", typeof(ZstdBlockCompress).Assembly, null, out _));
+
+    /// <summary>
+    /// If the native Zstd library is present on this computer.
+    /// </summary>
+    public static bool IsAvailable => isAvailable.Value;
+
+
     [DllImport("libzstd", CallingConvention = CallingConvention.Cdecl)]
     static extern UIntPtr ZSTD_compress(IntPtr dst, UIntPtr dstCapacity,
                                          IntPtr src, UIntPtr srcSize,

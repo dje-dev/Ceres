@@ -71,7 +71,8 @@ public sealed unsafe class GraphRewriterScratchBuffers : IDisposable
   /// Ensures all buffers have sufficient capacity for the given sizes.
   /// Grows buffers if needed. Zeroes buffers that require zero-initialization.
   /// </summary>
-  public void EnsureCapacity(int numNodes, int numTotalRetained)
+  /// <param name="clear">if the buffers are to be cleared (which touches about 28 bytes per node)</param>
+  public void EnsureCapacity(int numNodes, int numTotalRetained, bool clear = true)
   {
     if (numNodes > nodeCapacity)
     {
@@ -81,6 +82,11 @@ public sealed unsafe class GraphRewriterScratchBuffers : IDisposable
     if (numTotalRetained > retainedCapacity)
     {
       GrowRetainedBuffers(numTotalRetained);
+    }
+
+    if (!clear)
+    {
+      return;
     }
 
     // Zero buffers that need zero-init:

@@ -80,6 +80,11 @@ namespace Ceres.Chess.NNEvaluators.Defs
     /// A Fry chess transformer exported to ONNX (70-token input, 1968-move policy, expected-score value),
     /// run via ONNX Runtime with TensorRT or CUDA (see NNEvaluatorFry).
     /// </summary>
-    Fry
+    Fry,
+
+    /// <summary>
+    /// Coherent but artificial policy and value, computed on the CPU without any network (see NNEvaluatorSynthetic).
+    /// </summary>
+    Synthetic
   };
 }

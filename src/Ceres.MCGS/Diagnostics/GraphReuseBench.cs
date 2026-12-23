@@ -310,7 +310,7 @@ public static class GraphReuseBench
 
   readonly record struct Candidate(string Desc, int Depth, List<MGMove> Moves, GNode Node);
 
-  static List<(MGMove move, GNode child, int n)> ChildrenByN(GNode node)
+  internal static List<(MGMove move, GNode child, int n)> ChildrenByN(GNode node)
   {
     List<(MGMove, GNode, int)> list = new();
     if (node.NumEdgesExpanded == 0)

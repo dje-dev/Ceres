@@ -45,6 +45,13 @@ public struct GEdgeHeaderStruct : IEquatable<GEdgeHeaderStruct>
   [FieldOffset(6)] private FP16 actionU;
 #endif
 
+  /// <summary>
+  /// The uppermost bit must be cleared when storing a move, since it would make the header appear to be expanded.
+  /// In a move it is the castling flag. This is set only if the move was converted from an MGMove
+  /// (for random or uniform policies), not if it was decoded from the policy of a network.
+  /// </summary>
+  private const ushort MoveMask = 0x7FFF;
+
   #endregion
 
   #region Fields if expanded
@@ -154,7 +161,7 @@ public struct GEdgeHeaderStruct : IEquatable<GEdgeHeaderStruct>
     edgeBlockIndex = 0;
 
     this.p = p;
-    encodedMoveRawValue = move.RawValue;
+    encodedMoveRawValue = (ushort)(move.RawValue & MoveMask);
 
 #if ACTION_ENABLED
     this.actionV = actionV;
@@ -175,7 +182,7 @@ public struct GEdgeHeaderStruct : IEquatable<GEdgeHeaderStruct>
     Debug.Assert(IsUnintialized);
 
     this.p = p;
-    encodedMoveRawValue = move.RawValue;
+    encodedMoveRawValue = (ushort)(move.RawValue & MoveMask);
 
 #if ACTION_ENABLED
     this.actionV = actionV;

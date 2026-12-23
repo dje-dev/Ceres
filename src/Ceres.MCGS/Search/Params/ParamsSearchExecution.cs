@@ -149,7 +149,7 @@ public record ParamsSearchExecution
   /// Note that this value may be adjusted downward somewhat
   /// dynamically at runtime if graph size is very large.
   /// </summary>
-  public int SelectOperationParallelThresholdNumVisits = 28;
+  public int SelectOperationParallelThresholdNumVisits = 18;
 
  /// <summary>
   /// If the initialization of policies in tree nodes (after retrieval from NN)

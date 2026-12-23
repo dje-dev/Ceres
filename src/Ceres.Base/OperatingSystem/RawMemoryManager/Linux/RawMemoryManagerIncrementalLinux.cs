@@ -33,6 +33,12 @@ namespace Ceres.Base.OperatingSystem
     /// Maximum number of bytes ever allocated at any point in time.
     /// </summary>
     public static long MaxBytesAllocated = 0;
+
+    /// <summary>
+    /// If reservations request transparent huge pages (see USE_TRANSPARENT_HUGE_PAGES below).
+    /// On by default; can be disabled without rebuilding by setting the environment variable CERES_THP=0.
+    /// </summary>
+    public static readonly bool UseTransparentHugePages = System.Environment.GetEnvironmentVariable("CERES_THP") != "0";
   }
 
   /// <summary>
@@ -73,7 +79,7 @@ namespace Ceres.Base.OperatingSystem
     /// pre-reserved hugetlbfs pool and fails when it is absent. Costs nothing where unsupported:
     /// the call is a no-op on kernels without THP and simply returns an error which is ignored,
     /// and it is never reached on non-Linux platforms (MemoryBufferOS selects the Windows manager
-    /// there). Set to false to reserve with ordinary pages.
+    /// there). To reserve with ordinary pages see RawMemoryManagerIncrementalLinuxStats.UseTransparentHugePages.
     ///
     /// CAVEAT: where /sys/kernel/mm/transparent_hugepage/defrag is "madvise" (the Ubuntu
     /// default), advised regions compact SYNCHRONOUSLY in the page fault path, so on a
@@ -83,7 +89,7 @@ namespace Ceres.Base.OperatingSystem
     /// Verify it is taking effect during a search with:
     ///   grep AnonHugePages /proc/&lt;pid&gt;/smaps_rollup
     /// </summary>
-    internal const bool USE_TRANSPARENT_HUGE_PAGES = false;
+    internal static bool USE_TRANSPARENT_HUGE_PAGES => RawMemoryManagerIncrementalLinuxStats.UseTransparentHugePages;
 
 
     static bool largePageAllocationEverFailed = false;

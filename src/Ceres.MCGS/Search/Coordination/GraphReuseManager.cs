@@ -363,7 +363,7 @@ public static class GraphReuseManager
         ex.NewGraph.ReuseLiveLowerBound = ex.NodesAfter;
         ex.NewGraph.ReuseNodesAtLastDecision = ex.NodesAfter;
         ex.NewGraph.ReusePathLengthAtLastDecision = 0;
-        NoteExtractionSpeed(ex.NodesAfter, ex.ElapsedSeconds + disposeSeconds);
+        NoteExtractionSpeed(ex.NewGraph, ex.ElapsedSeconds + disposeSeconds);
         BenchLastPrepare = new BenchPrepareStats(isPromotion ? "Promote" : "Extract", reason, benchDecideSeconds,
                                                  decision.ReachabilityCheckSeconds, decision.ReachableNodes,
                                                  benchNodesBefore, ex.NodesAfter, ex.CopySeconds, ex.FinalizeSeconds,
@@ -448,8 +448,13 @@ public static class GraphReuseManager
   /// <summary>
   /// Guarded extraction: once a copy of everything still reachable would no longer fit within the memory
   /// budget two moves from now, extract while it still does, on more generous terms.
+  ///
+  /// Declining here usually means that the graph has to be abandoned a few moves later, because by then a copy no
+  /// longer fits. The cost of an extraction per move of room which it gains is proportional to live / (1 - live)
+  /// and inversely proportional to the extraction speed. As extraction became at least 3 times faster (Dec 2026)
+  /// the limit was raised from 0.50 to 0.75, at which this cost is the same as it was before.
   /// </summary>
-  public const double GUARD_MAX_LIVE_FRACTION = 0.50;
+  public const double GUARD_MAX_LIVE_FRACTION = 0.75;
   public const double GUARD_MAX_TIME_FRACTION = 0.25;
 
   /// <summary>
@@ -477,10 +482,20 @@ public static class GraphReuseManager
 
   /// <summary>
   /// Extraction speed (retained nodes per second, enumeration and disposal included) used to estimate
-  /// the cost of an extraction. Starts at a conservative figure (3.2-5.0M measured on 32 processors with
-  /// the N/Q/D recomputation off) and thereafter tracks what this process actually achieves.
+  /// the cost of an extraction. Starts at a conservative figure and thereafter tracks what this process
+  /// actually achieves. Measured Dec 2026 with 7.5 million nodes retained: on 10 cores 10-13M for the first
+  /// extraction of a process and then 18-20M, on 2 cores 8M and then 12M.
   /// </summary>
-  static double extractNodesPerSecond = 2_500_000;
+  static double extractNodesPerSecond = 7_500_000;
+
+  /// <summary>
+  /// Same, for graphs which also have a dictionary of positions with their history.
+  /// Rebuilding this takes most of the time (about 4M measured on 10 cores).
+  /// </summary>
+  static double extractNodesPerSecondWithHistory = 2_500_000;
+
+  static ref double ExtractNodesPerSecond(Graph graph)
+    => ref graph.HasPositionAndSequenceDictionary ? ref extractNodesPerSecondWithHistory : ref extractNodesPerSecond;
 
   /// <summary>
   /// If a graph which has been replaced (by an extracted copy) or abandoned is released on a background
@@ -518,12 +533,15 @@ public static class GraphReuseManager
   }
 
 
-  static void NoteExtractionSpeed(int nodesRetained, double seconds)
+  static void NoteExtractionSpeed(Graph newGraph, double seconds)
   {
-    if (nodesRetained >= 100_000 && seconds > 0.05)
+    // (Small extractions are dominated by fixed costs and would make large ones appear too slow.)
+    int nodesRetained = newGraph.Store.NodesStore.NumUsedNodes;
+    if (nodesRetained >= 1_000_000)
     {
-      double observed = Math.Clamp(nodesRetained / seconds, 200_000, 20_000_000);
-      extractNodesPerSecond = 0.5 * extractNodesPerSecond + 0.5 * observed;
+      double observed = Math.Clamp(nodesRetained / seconds, 200_000, 50_000_000);
+      ref double nodesPerSecond = ref ExtractNodesPerSecond(newGraph);
+      nodesPerSecond = 0.5 * nodesPerSecond + 0.5 * observed;
     }
   }
 
@@ -540,7 +558,7 @@ public static class GraphReuseManager
   ///   2. Graph trivially small, or memory and node store both less than half used -> reuse; nothing is measured.
   ///   3. Otherwise, extract if the part of the graph still reachable from the search root is
   ///        - at most 25% of it and costs at most 10% of the move                         (opportunistic), or
-  ///        - at most 50% / 25% of the move, when a copy would no longer fit four moves from now (guarded), or
+  ///        - at most 75% / 25% of the move, when a copy would no longer fit four moves from now (guarded), or
   ///        - at most 85% / 50% of the move, when room for fewer than two more moves remains (obligatory);
   ///      and only if old and new graph together fit within the memory budget.
   ///   4. If room for fewer than two moves remains and extraction does not qualify  -> abandon (logged in red).
@@ -715,12 +733,13 @@ public static class GraphReuseManager
 
     // The largest live set that would be extracted on those terms.
     double availableTime = searchLimit.IsTimeLimit ? searchLimit.Value : double.MaxValue;
+    double nodesPerSecond = ExtractNodesPerSecond(graph);
     double maxLive = maxLiveFraction * totalNodes;
     if (availableTime < double.MaxValue)
     {
       // (Releasing the old graph costs the move nothing when it is done in the background.)
       double disposeSeconds = DISPOSE_IN_BACKGROUND ? 0.0 : totalNodes * BYTES_PER_NODE / DISPOSE_BYTES_PER_SEC;
-      maxLive = Math.Min(maxLive, (maxTimeFraction * availableTime - disposeSeconds) * extractNodesPerSecond);
+      maxLive = Math.Min(maxLive, (maxTimeFraction * availableTime - disposeSeconds) * nodesPerSecond);
     }
     maxLive = Math.Min(maxLive, copyRoomNodes);                                    // both graphs must fit
     if (mustAct)
@@ -768,7 +787,7 @@ public static class GraphReuseManager
         if (availableTime < double.MaxValue)
         {
           opportunisticMaxLive = Math.Min(opportunisticMaxLive,
-                                          OPPORTUNISTIC_MAX_TIME_FRACTION * availableTime * extractNodesPerSecond);
+                                          OPPORTUNISTIC_MAX_TIME_FRACTION * availableTime * nodesPerSecond);
         }
 
         bool meetsOpportunisticTerms = pressure >= OPPORTUNISTIC_MIN_PRESSURE
@@ -789,7 +808,7 @@ public static class GraphReuseManager
     {
       return new ReuseDecision(GraphReuseAction.Extract,
         $"{Situation()}; {reachable.Count:N0} reachable ({(double)reachable.Count / totalNodes:P0}, "
-      + $"~{reachable.Count / extractNodesPerSecond:F1}s)",
+      + $"~{reachable.Count / nodesPerSecond:F1}s)",
         countSecs, reachable.Count, reachable);
     }
 

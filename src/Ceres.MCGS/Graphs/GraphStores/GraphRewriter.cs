@@ -876,24 +876,37 @@ public static unsafe class GraphRewriter
   // (MakeChildNewRootSelective), which drop children of retained nodes.
 
 
-  internal static FinalizePhaseTimings FinalizeAfterCopy(Graph graph, int numReachable, PositionWithHistory newPriorMoves)
+  /// <param name="nodesComplete">if the caller has already created the parent links of all nodes and cleared their
+  /// root flags (otherwise this is done here, by a serial traversal of the graph)</param>
+  internal static FinalizePhaseTimings FinalizeAfterCopy(Graph graph, int numReachable, PositionWithHistory newPriorMoves,
+                                                         bool nodesComplete = false)
   {
     // Lazily create and size the scratch buffers on THIS (new) graph.
     // Pass small sizes (numReachable+1) for both: the tail phases only use the retained-sized
     // buffers (incomingN/visited/positions/runningHashes); OldToNew is unused here, so there is
     // no O(old graph) zeroing cost.
+    // They need not be cleared if used only by Phase 6 in position mode (as a list of collisions).
     int numTotalRetained = numReachable + 1;
     graph.RewriterScratchBuffers ??= new GraphRewriterScratchBuffers();
     GraphRewriterScratchBuffers scratch = graph.RewriterScratchBuffers;
-    scratch.EnsureCapacity(numTotalRetained, numTotalRetained);
+    scratch.EnsureCapacity(numTotalRetained, numTotalRetained,
+                           clear: !nodesComplete || graph.HasPositionAndSequenceDictionary);
 
     // Bypass lock assertions during exclusive (single-threaded, quiescent) graph construction.
     graph.Store.IsRewriting = true;
 
     Stopwatch sw = Stopwatch.StartNew();
 
-    // Phase 5: Rebuild parent store from edges (also accumulates incoming edge.N into scratch.GeneralA).
-    Phase5RebuildParentStore(graph, numReachable, scratch);
+    // Phase 5: Rebuild parent store from edges (also accumulates incoming edge.N into scratch.GeneralA,
+    // which however is needed only by Phase 5a).
+    if (nodesComplete)
+    {
+      DebugVerifyFirstParentChains(graph, numTotalRetained);
+    }
+    else
+    {
+      Phase5RebuildParentStore(graph, numReachable, scratch);
+    }
     double t1 = sw.Elapsed.TotalSeconds;
 
     // (No Phase 5a: the complete reachable subgraph was copied, so N/Q/D stay exactly as they were
@@ -902,7 +915,7 @@ public static unsafe class GraphRewriter
     double t2 = sw.Elapsed.TotalSeconds;
 
     // Phase 5b: Set root flags / cached pointers / history.
-    Phase5bSetupRootState(graph, newPriorMoves);
+    Phase5bSetupRootState(graph, newPriorMoves, flagsAlreadyCleared: nodesComplete);
     double t3 = sw.Elapsed.TotalSeconds;
 
     // Phase 6: Rebuild transposition dictionaries and NodeIndexSet store.
@@ -924,6 +937,27 @@ public static unsafe class GraphRewriter
     // Phase 5a is broken out into scale / fixup / Q-D sub-timings (plus fixup pass count).
     return new FinalizePhaseTimings(t1, p5a.Scale, p5a.Fixup, p5a.QD, p5a.FixupPasses,
                                     t3 - t2, t4 - t3, t5 - t4, t6 - t5);
+  }
+
+
+  /// <summary>
+  /// Rebuilds the transposition dictionaries (and sibling sets) of a quiescent graph from its nodes,
+  /// leaving everything else untouched. Used when the stores were restored from a GraphSnapshot.
+  /// </summary>
+  /// <param name="graph"></param>
+  internal static void RebuildDictionaries(Graph graph)
+  {
+    int numNodes = graph.NodesStore.NumUsedNodes;
+    graph.RewriterScratchBuffers ??= new GraphRewriterScratchBuffers();
+    GraphRewriterScratchBuffers scratch = graph.RewriterScratchBuffers;
+    scratch.EnsureCapacity(numNodes + 1, numNodes + 1, clear: graph.HasPositionAndSequenceDictionary);
+
+    graph.Store.IsRewriting = true;
+    // In position mode the nodes all have distinct keys, therefore their order does not matter.
+    Phase6RebuildDictionaries(graph, numNodes, scratch, out _, out _,
+                              inCreationOrder: !graph.Store.UsesPositionEquivalenceMode);
+    graph.Store.IsRewriting = false;
+    ReleaseScratchBuffers(graph);
   }
 
 
@@ -1837,9 +1871,17 @@ public static unsafe class GraphRewriter
 
     int* incomingNPtr = scratch.GeneralAPtr;
     Phase5RebuildParentStoreSinglePass(graph, parentsStore, numTotalRetained, incomingNPtr, scratch);
+    DebugVerifyFirstParentChains(graph, numTotalRetained);
+  }
 
-#if DEBUG
-    // Verify graph-parent invariant: following position-0 parents from every node reaches root.
+
+  /// <summary>
+  /// Verifies the graph-parent invariant: following position-0 parents from every node reaches the root.
+  /// </summary>
+  [Conditional("DEBUG")]
+  static void DebugVerifyFirstParentChains(Graph graph, int numTotalRetained)
+  {
+    GParentsStore parentsStore = graph.ParentsStore;
     for (int nodeIdx = 2; nodeIdx < numTotalRetained; nodeIdx++)
     {
       int current = nodeIdx;
@@ -1854,7 +1896,6 @@ public static unsafe class GraphRewriter
           : parentsStore.DetailSegments.SegmentRef(hdr.AsSegmentLinkIndex).Entries[0].AsDirectParentNodeIndex.Index;
       }
     }
-#endif
   }
 
 
@@ -2515,11 +2556,11 @@ public static unsafe class GraphRewriter
   /// PositionHistory/HistoryHashes. Must run before Phase 6 because CalcPosition()
   /// relies on IsGraphRoot and PriorPositionsMG being correct.
   /// </summary>
-  static unsafe void Phase5bSetupRootState(Graph graph, PositionWithHistory newPriorMoves)
+  static unsafe void Phase5bSetupRootState(Graph graph, PositionWithHistory newPriorMoves, bool flagsAlreadyCleared = false)
   {
     // Clear IsSearchRoot and IsGraphRoot from all retained nodes to prevent
     // stale flags after compaction (the old root's copy retains these flags).
-    int numTotal = graph.NodesStore.NumTotalNodes;
+    int numTotal = flagsAlreadyCleared ? 0 : graph.NodesStore.NumTotalNodes;
     for (int i = 1; i < numTotal; i++)
     {
       ref GNodeStruct n = ref graph.NodesBufferOS[i];
@@ -2590,8 +2631,11 @@ public static unsafe class GraphRewriter
   /// The standalone and position+sequence dict rebuilds run in parallel
   /// since they write to independent dictionaries and read disjoint node fields.
   /// </summary>
+  /// <param name="inCreationOrder">if of several nodes having the same standalone key it must be the first created
+  /// (having lowest index) which is registered, rather than an arbitrary one. Required if nodes may still have
+  /// deferred policies, because the registered node serves as source of policies.</param>
   static void Phase6RebuildDictionaries(Graph graph, int numRetained, GraphRewriterScratchBuffers scratch,
-                                         out double standaloneTime, out double posSeqTime)
+                                         out double standaloneTime, out double posSeqTime, bool inCreationOrder = false)
   {
     int numTotalRetained = numRetained + 1;
 
@@ -2611,8 +2655,7 @@ public static unsafe class GraphRewriter
     }
     else
     {
-      graph.transpositionsPosStandalone =
-        new Ceres.Base.DataTypes.ConcurrentDictionaryExtendible<PosHash64WithMove50AndReps, GNodeIndexSetIndex>(DICTIONARY_CONCURRENCY, numRetained);
+      graph.transpositionsPosStandalone = graph.NewStandaloneDictionary(numRetained);
     }
 
     bool needPosSeqDict = graph.GraphEnabled
@@ -2647,7 +2690,14 @@ public static unsafe class GraphRewriter
       });
 
       Stopwatch ssw = Stopwatch.StartNew();
-      Phase6RebuildStandaloneDictParallel(graph, numTotalRetained, scratch);
+      if (inCreationOrder)
+      {
+        Phase6RebuildStandaloneDictSequential(graph, numTotalRetained);
+      }
+      else
+      {
+        Phase6RebuildStandaloneDictParallel(graph, numTotalRetained, scratch);
+      }
       standaloneTime = ssw.Elapsed.TotalSeconds;
 
       posSeqTask.Wait();
@@ -2656,7 +2706,14 @@ public static unsafe class GraphRewriter
     else
     {
       Stopwatch ssw = Stopwatch.StartNew();
-      Phase6RebuildStandaloneDictParallel(graph, numTotalRetained, scratch);
+      if (inCreationOrder)
+      {
+        Phase6RebuildStandaloneDictSequential(graph, numTotalRetained);
+      }
+      else
+      {
+        Phase6RebuildStandaloneDictParallel(graph, numTotalRetained, scratch);
+      }
       standaloneTime = ssw.Elapsed.TotalSeconds;
       posSeqTime = 0;
     }
@@ -2693,7 +2750,9 @@ public static unsafe class GraphRewriter
     int* collisionNodesPtr = scratch.GeneralAPtr;
     int collisionCount = 0;
 
-    int maxDop = Math.Max(2, System.Environment.ProcessorCount / 3);
+    // (Phase 6b exists only if there is also a position+sequence dictionary to be rebuilt.)
+    int maxDop = graph.HasPositionAndSequenceDictionary ? Math.Max(2, System.Environment.ProcessorCount / 3)
+                                                        : System.Environment.ProcessorCount;
 
     // In single-dictionary PositionEquivalence mode the standalone dict doubles as the
     // node-identity dedup index, keyed by the POSITION-ONLY key (Move50Category=default,
@@ -2705,7 +2764,25 @@ public static unsafe class GraphRewriter
     // the live dedup lookup finds the board after a rewrite/extract (else duplicate nodes).
     bool posEquivSingleDict = Graph.SINGLE_DICTIONARY_POSITION_MODE && graph.Store.UsesPositionEquivalenceMode;
 
-    Parallel.For(1, numTotalRetained, new ParallelOptions { MaxDegreeOfParallelism = maxDop }, newIdx =>
+    // The nodes are read sequentially but the dictionary is accessed at random,
+    // therefore its entries are prefetched for nodes somewhat ahead.
+    const int NodesPerRange = 8192;
+    const int PrefetchDistance = 12;
+    Parallel.ForEach(System.Collections.Concurrent.Partitioner.Create(1, numTotalRetained, NodesPerRange),
+                     new ParallelOptions { MaxDegreeOfParallelism = maxDop }, range =>
+    {
+      for (int newIdx = range.Item1; newIdx < range.Item2; newIdx++)
+      {
+        if (newIdx + PrefetchDistance < range.Item2)
+        {
+          ref GNodeStruct aheadRef = ref graph.NodesBufferOS[newIdx + PrefetchDistance];
+          graph.PrefetchTranspositionEntry(MGPositionHashing.Hash64WithMove50AndRepsAdded(aheadRef.HashStandalone, 0, aheadRef.miscFields.Move50Category));
+        }
+        RegisterNode(newIdx);
+      }
+    });
+
+    void RegisterNode(int newIdx)
     {
       ref GNodeStruct nodeRef = ref graph.NodesBufferOS[newIdx];
 
@@ -2742,7 +2819,7 @@ public static unsafe class GraphRewriter
         int slot = Interlocked.Increment(ref collisionCount) - 1;
         collisionNodesPtr[slot] = newIdx;
       }
-    });
+    }
 
     // Pass 2: Sequential collision handling (NodeIndexSet creation/extension).
     // Skipped when sibling sets are not maintained: each colliding node simply keeps the first

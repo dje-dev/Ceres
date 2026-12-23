@@ -135,6 +135,12 @@ public struct MCGSPathVisit
   /// </summary>
   public volatile int NumVisitsAttemptedPendingBackup;
 
+  /// <summary>
+  /// Spin lock protecting NumVisitsAttemptedPendingBackup and Accumulator
+  /// when multiple paths pass through this visit during backup (nonzero if held).
+  /// </summary>
+  internal int MergeLock;
+
   #endregion
 
 
@@ -238,6 +244,7 @@ public struct MCGSPathVisit
 
     MovesList = null;
     Accumulator = default;
+    MergeLock = 0;
     ParentChildEdge = default;
 
     NumPolicyMoves = parentOfThisVisitNode.NumPolicyMoves;

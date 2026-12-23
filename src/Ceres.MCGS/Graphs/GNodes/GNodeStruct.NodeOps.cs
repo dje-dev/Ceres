@@ -131,6 +131,36 @@ public partial struct GNodeStruct
 
 
   /// <summary>
+  /// Adds delta to either NumInFlight0 or NumInFlight1. The caller must hold the lock of the parent
+  /// node of the edge, which protects these counters (their readers tolerate concurrent changes).
+  /// An interlocked operation would be not only superfluous but costly, because
+  /// the processor cannot proceed past it while waiting for the cache line to arrive.
+  /// </summary>
+  public unsafe static void UpdateEdgeNInFlightParentLocked(GEdge edge, int iteratorID, int adjust)
+  {
+    if (!Search.Params.MCGSParamsFixed.PlainInFlightUpdates)
+    {
+      UpdateEdgeNInFlightForIterator(edge, iteratorID, adjust);
+      return;
+    }
+
+    Debug.Assert(iteratorID is 0 or 1);
+    Debug.Assert(adjust >= short.MinValue && adjust <= short.MaxValue);
+    Debug.Assert(edge.ParentNode.IsLocked);
+    if (iteratorID == 0)
+    {
+      Debug.Assert(edge.edgeStructPtr->NumInFlight0 + adjust >= 0);
+      edge.edgeStructPtr->NumInFlight0 = (ushort)(edge.edgeStructPtr->NumInFlight0 + adjust);
+    }
+    else
+    {
+      Debug.Assert(edge.edgeStructPtr->NumInFlight1 + adjust >= 0);
+      edge.edgeStructPtr->NumInFlight1 = (ushort)(edge.edgeStructPtr->NumInFlight1 + adjust);
+    }
+  }
+
+
+  /// <summary>
   /// Atomically adds delta to either NumInFlight0 or NumInFlight1.
   /// </summary>
   public unsafe static void UpdateEdgeNInFlightForIterator(GEdge edge, int iteratorID, int adjust)

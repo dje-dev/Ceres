@@ -117,16 +117,28 @@ public partial class MCGSBackup
       GEdge visitEdge = visitPathRef.ParentChildEdge;
 
       // Prefetch the edge structure to reduce memory latency when accessed later
-      visitEdge.Prefetch();
+      if (MCGSParamsFixed.PrefetchBackupImmediate)
+      {
+        visitEdge.Prefetch();
+      }
 
       GNode parentNode = visitEdge.ParentNode;
+
+      if (MCGSParamsFixed.BackupMergeUsesVisitLock
+       && !TryContinueThroughMergePointVisitLock(ref visitPathRef, haveProcessedLeaf,
+                                                 ref numVisitsAttempted, ref numVisitsAccepted,
+                                                 ref sV, ref sV2))
+      {
+        return;
+      }
 
       using (new NodeLockBlock(parentNode))
       {
         // Check if this is a synchronization edge where multiple paths converge.
         // If other paths have yet to arrive here, our contribution has been deposited
         // into the accumulator and the last of them will finish the work.
-        if (!TryContinueThroughMergePoint(ref visitPathRef, haveProcessedLeaf,
+        if (!MCGSParamsFixed.BackupMergeUsesVisitLock
+         && !TryContinueThroughMergePoint(ref visitPathRef, haveProcessedLeaf,
                                           ref numVisitsAttempted, ref numVisitsAccepted,
                                           ref sV, ref sV2))
         {
@@ -147,7 +159,7 @@ public partial class MCGSBackup
 
         // STEP 3: decrement NInFlight.
         Debug.Assert(numVisitsAttempted <= short.MaxValue);
-        GNodeStruct.UpdateEdgeNInFlightForIterator(visitEdge, iteratorID, (short)-numVisitsAttempted);
+        GNodeStruct.UpdateEdgeNInFlightParentLocked(visitEdge, iteratorID, (short)-numVisitsAttempted);
 
         // STEP 4: update parent node fields.
         if (numVisitsAccepted > 0)
@@ -292,6 +304,57 @@ public partial class MCGSBackup
       // Clear after consumption so that a protocol violation (the counter reaching zero
       // twice due to a select-side arming bug) cannot silently re-merge stale contributions.
       inFlightAccumulator = default;
+    }
+
+    return true;
+  }
+
+
+  /// <summary>
+  /// Same function as TryContinueThroughMergePoint, but called without holding the parent node lock.
+  ///
+  /// A visit whose pending count equals that of the current path has no further arrivals outstanding, so no
+  /// lock is needed (the count is written last by earlier arrivals, thus their deposits are visible).
+  /// This is the case for the majority of visits, which are not shared between paths at all.
+  /// Otherwise the lock within the visit is used, avoiding any access to the graph node
+  /// by the paths which stop here.
+  /// </summary>
+  private static bool TryContinueThroughMergePointVisitLock(ref MCGSPathVisit visitPathRef, bool haveProcessedLeaf,
+                                                            ref int numVisitsAttempted, ref int numVisitsAccepted,
+                                                            ref double sV, ref double sV2)
+  {
+    if (haveProcessedLeaf && visitPathRef.NumVisitsAttemptedPendingBackup != numVisitsAttempted)
+    {
+      SpinWait spinner = default;
+      while (Interlocked.CompareExchange(ref visitPathRef.MergeLock, 1, 0) != 0)
+      {
+        spinner.SpinOnce(sleep1Threshold: -1);
+      }
+
+      int numStillPending = visitPathRef.NumVisitsAttemptedPendingBackup - numVisitsAttempted;
+      if (numStillPending > 0)
+      {
+        // There are more paths yet to arrive, the last of which will finish the work.
+        visitPathRef.Accumulator.DoAdd(numVisitsAttempted, numVisitsAccepted, sV, sV2);
+        visitPathRef.NumVisitsAttemptedPendingBackup = numStillPending; // volatile write, publishes the deposit
+        Volatile.Write(ref visitPathRef.MergeLock, 0);
+        return false;
+      }
+      Volatile.Write(ref visitPathRef.MergeLock, 0);
+    }
+
+    visitPathRef.NumVisitsAttemptedPendingBackup -= numVisitsAttempted;
+
+    if (haveProcessedLeaf && visitPathRef.Accumulator.NumVisitsAttempted > 0)
+    {
+      // Merge the contributions deposited by other paths (see TryContinueThroughMergePoint).
+      ref MCGSBackupAccumulator accumulator = ref visitPathRef.Accumulator;
+      accumulator.DoAdd(numVisitsAttempted, numVisitsAccepted, sV, sV2);
+      numVisitsAttempted = accumulator.NumVisitsAttempted;
+      numVisitsAccepted = accumulator.NumVisitsAccepted;
+      sV = accumulator.SumV;
+      sV2 = accumulator.SumV2;
+      accumulator = default;
     }
 
     return true;

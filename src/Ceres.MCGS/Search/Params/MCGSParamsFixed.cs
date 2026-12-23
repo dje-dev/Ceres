@@ -56,6 +56,68 @@ public static class MCGSParamsFixed
   /// </summary>
   public const bool USE_LEGACY_CONCURRENT_DICTIONARY = false;
 
+  /// <summary>
+  /// If the standalone transposition table uses ConcurrentDictionaryFlat, which locates an entry with a
+  /// single (prefetchable) cache miss, rather than ConcurrentDictionaryExtendible which needs a chain
+  /// of about four dependent ones. Can be switched off for A/B timing by setting the environment
+  /// variable CERES_FLAT_TT=0 (static readonly, thus a constant to the optimizing JIT).
+  /// </summary>
+  public static readonly bool UseFlatTranspositionTable = System.Environment.GetEnvironmentVariable("CERES_FLAT_TT") != "0";
+
+  /// <summary>
+  /// If the transposition table line for an unexpanded child is prefetched as soon as the hash of the
+  /// child position is known, so that the miss overlaps with generation of the moves of the child.
+  /// Applicable only with UseFlatTranspositionTable and if prefetch is supported (CERES_PREFETCH_TT=0 disables).
+  /// </summary>
+  public static readonly bool PrefetchTranspositionTable = System.Environment.GetEnvironmentVariable("CERES_PREFETCH_TT") != "0";
+
+  /// <summary>
+  /// If the backup phase prefetches the path slots, edges and nodes of paths a few positions ahead of
+  /// the one being backed up. All of these addresses are known in advance, whereas without lookahead
+  /// each level of each path takes its misses one after another (CERES_PREFETCH_BACKUP=0 disables).
+  /// </summary>
+  public static readonly bool PrefetchBackupLookahead = System.Environment.GetEnvironmentVariable("CERES_PREFETCH_BACKUP") != "0";
+
+  /// <summary>
+  /// If the select phase processes pending descents in breadth first (rather than depth first) order.
+  ///
+  /// Descending a line which is not in cache is a chain of dependent misses at each level (node, edge
+  /// headers, edges) which nothing can be overlapped with if the line is followed all the way down before
+  /// starting the next. With the pending descents in a queue the data for those
+  /// a few positions from the front can be prefetched while others are processed.
+  ///
+  /// The order in which paths are extended changes, but only in ways
+  /// which also arise if the select phase uses multiple threads (CERES_INTERLEAVED_SELECT=1 enables).
+  /// </summary>
+  public static readonly bool InterleavedSelect = System.Environment.GetEnvironmentVariable("CERES_INTERLEAVED_SELECT") == "1";
+
+  /// <summary>
+  /// Number of positions from the front of the queue at which edges are prefetched (with InterleavedSelect).
+  /// </summary>
+  public static readonly int InterleavedSelectPrefetchDistance
+    = int.Parse(System.Environment.GetEnvironmentVariable("CERES_INTERLEAVED_DISTANCE") ?? "3");
+
+  /// <summary>
+  /// If the coordination of multiple paths passing through one path visit during backup uses a lock within
+  /// the visit itself (and none at all for the majority of visits, used by a single path), rather than the
+  /// lock of the associated graph node. The latter requires an additional cache line in exclusive state,
+  /// which near the root is highly contended (CERES_BACKUP_SLOT_MERGE=0 disables, for A/B timing).
+  /// </summary>
+  public static readonly bool BackupMergeUsesVisitLock = System.Environment.GetEnvironmentVariable("CERES_BACKUP_SLOT_MERGE") != "0";
+
+  /// <summary>
+  /// If in-flight counters of edges are updated using ordinary rather than interlocked operations where the
+  /// lock of the parent node (which protects them) is held. (CERES_PLAIN_INFLIGHT=0 disables, for A/B timing).
+  /// </summary>
+  public static readonly bool PlainInFlightUpdates = System.Environment.GetEnvironmentVariable("CERES_PLAIN_INFLIGHT") != "0";
+
+  /// <summary>
+  /// If the backup phase prefetches each edge immediately before locking its parent node.
+  /// Not effective since issued too late to be of use, and superseded by PrefetchBackupLookahead
+  /// (CERES_PREFETCH_BACKUP_IMMEDIATE=1 enables, for A/B timing).
+  /// </summary>
+  public static readonly bool PrefetchBackupImmediate = System.Environment.GetEnvironmentVariable("CERES_PREFETCH_BACKUP_IMMEDIATE") == "1";
+
   #region Transposition dictionary initial sizing
 
   // The per-graph transposition dictionaries are "right-sized" up front from the search budget
@@ -84,6 +146,16 @@ public static class MCGSParamsFixed
   /// distinct positions across the multiple moves that share a single (reused) graph.
   /// </summary>
   public const double DICTIONARY_SIZE_HINT_REUSE_ACCUM_FACTOR = 30.0;
+
+  /// <summary>
+  /// Ceiling for the initial capacity of the transposition table of a new search if UseFlatTranspositionTable.
+  ///
+  /// This is deliberately small. Entries are scattered at random over the whole table, thus nearly all
+  /// of its memory becomes resident as soon as a small fraction of its entries are in use, and an oversized
+  /// table would waste gigabytes. On the other hand growth is inexpensive, since it happens
+  /// one small segment at a time without ever pausing the search.
+  /// </summary>
+  public const int FlatTableInitialCapacityMax = 250_000;
 
   #endregion
 

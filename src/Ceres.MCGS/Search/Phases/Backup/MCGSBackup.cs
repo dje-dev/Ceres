@@ -111,9 +111,46 @@ public partial class MCGSBackup
     //       on others having had their leaves initialized.
     PreparePathsForBackup(paths);
 
-    foreach (MCGSPath path in paths)
+    int numPaths = paths.Count;
+    for (int i = 0; i < numPaths; i++)
     {
-      BackupReduced(strategy, path, iterator.IteratorID);
+      if (MCGSParamsFixed.PrefetchBackupLookahead && Prefetcher.IsPrefetchSupported)
+      {
+        if (i + SlotsPrefetchDistance < numPaths)
+        {
+          paths[i + SlotsPrefetchDistance].PrefetchSlotsForBackup();
+        }
+        if (i + GraphPrefetchDistance < numPaths)
+        {
+          paths[i + GraphPrefetchDistance].PrefetchGraphForBackup();
+        }
+      }
+
+      BackupReduced(strategy, paths[i], iterator.IteratorID);
+    }
+  }
+
+
+  /// <summary>
+  /// Number of paths by which prefetching runs ahead of backup (for each of the two stages).
+  /// </summary>
+  const int SlotsPrefetchDistance = 4;
+  const int GraphPrefetchDistance = 2;
+
+
+  /// <summary>
+  /// Starts prefetching for the paths at the beginning of a chunk
+  /// (which no earlier path of the chunk could have prefetched).
+  /// </summary>
+  private void PrefetchChunkStart(int chunkStart, int chunkEnd)
+  {
+    for (int i = chunkStart; i < Math.Min(chunkEnd, chunkStart + SlotsPrefetchDistance); i++)
+    {
+      cachedPathsBuffer[i].PrefetchSlotsForBackup();
+    }
+    for (int i = chunkStart; i < Math.Min(chunkEnd, chunkStart + GraphPrefetchDistance); i++)
+    {
+      cachedPathsBuffer[i].PrefetchGraphForBackup();
     }
   }
 
@@ -226,8 +263,26 @@ public partial class MCGSBackup
         chunkEnd = numPaths; // final chunk, partially past the end of the batch
       }
 
+      bool prefetch = MCGSParamsFixed.PrefetchBackupLookahead && Prefetcher.IsPrefetchSupported;
+      if (prefetch)
+      {
+        PrefetchChunkStart(chunkStart, chunkEnd);
+      }
+
       for (int pathIndex = chunkStart; pathIndex < chunkEnd; pathIndex++)
       {
+        if (prefetch)
+        {
+          if (pathIndex + SlotsPrefetchDistance < chunkEnd)
+          {
+            cachedPathsBuffer[pathIndex + SlotsPrefetchDistance].PrefetchSlotsForBackup();
+          }
+          if (pathIndex + GraphPrefetchDistance < chunkEnd)
+          {
+            cachedPathsBuffer[pathIndex + GraphPrefetchDistance].PrefetchGraphForBackup();
+          }
+        }
+
         BackupReduced(strategy, cachedPathsBuffer[pathIndex], iterator.IteratorID);
       }
     }

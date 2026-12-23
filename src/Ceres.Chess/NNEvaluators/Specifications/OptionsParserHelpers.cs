@@ -271,6 +271,12 @@ namespace Ceres.Chess.NNEvaluators.Specifications.Internal
         thisNetID = netStrWithPrecision.Substring(14);
         NN_EVAL_TYPE = NNEvaluatorType.RandomNarrow;
       }
+      else if (netStrWithPrecision.ToUpper().StartsWith("SYNTHETIC:"))
+      {
+        // Net specification "SYNTHETIC:" (options for example "SYNTHETIC:|SHARP=3;NPS=100000", see NNEvaluatorSynthetic).
+        thisNetID = netStrWithPrecision.Substring(10);
+        NN_EVAL_TYPE = NNEvaluatorType.Synthetic;
+      }
       else if (netStrWithPrecision.ToUpper().StartsWith("COMBO_PHASED:"))
       {
         thisNetID = netStrWithPrecision.Substring(13);

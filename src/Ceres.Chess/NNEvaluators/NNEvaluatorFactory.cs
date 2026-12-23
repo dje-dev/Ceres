@@ -340,6 +340,10 @@ namespace Ceres.Chess.NNEvaluators
           ret = new NNEvaluatorRandom(NNEvaluatorRandom.RandomType.NarrowPolicy, true);
           break;
 
+        case NNEvaluatorType.Synthetic:
+          ret = new NNEvaluatorSynthetic(NNEvaluatorSynthetic.Settings.FromOptions(optionsDict));
+          break;
+
         case NNEvaluatorType.Ceres:
           string[] CERES_ENGINE_TYPES = { "CUDA", "CUDA16", "CUDA32",
                                           "TENSORRTNATIVE",
