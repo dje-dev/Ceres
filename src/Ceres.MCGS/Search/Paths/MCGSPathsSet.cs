@@ -40,7 +40,7 @@ public partial class MCGSPathsSet : IDisposable
   /// reuses the same backing array instead of orphaning the queue's internal segments to
   /// the GC every batch. Filled lock-free during parallel select via AddConcurrent (all
   /// readers run only after the select-phase worker-pool barrier). Sized to the path pool
-  /// capacity (maxBatchSize + 5; see MCGSIterator.paths), which hard-bounds the path count.
+  /// capacity (see MCGSIteratorBuffers), which hard-bounds the path count.
   /// </summary>
   public readonly ListBounded<MCGSPath> Paths;
 
@@ -97,7 +97,7 @@ public partial class MCGSPathsSet : IDisposable
   /// workers (ArraySegmentRef.EnsureSize reallocates and copies the storage), so the
   /// records are deferred to the quiescent backup phase (see MCGSSelect.ApplyDroppedVisits).
   /// </summary>
-  internal readonly ConcurrentQueue<(MCGSPath path, int numSlotsUsed, int numVisits)> PendingDroppedVisits = new();
+  internal readonly ConcurrentQueue<(MCGSPath path, int numSlotsUsed, int numVisits)> PendingDroppedVisits;
 
   /// <summary>
   /// Records that numVisits assigned down this path are being abandoned at its current
@@ -120,14 +120,15 @@ public partial class MCGSPathsSet : IDisposable
   /// Constructor
   /// </summary>
   /// <param name="parentIterator"></param>
-  /// <param name="maxBatchSize"></param>
-  public MCGSPathsSet(MCGSIterator parentIterator, int maxBatchSize)
+  /// <param name="buffers">storage to be used for the paths (the statistics belong to this object, and
+  /// therefore remain available after the search even though the storage is passed on to the next one)</param>
+  public MCGSPathsSet(MCGSIterator parentIterator, MCGSIteratorBuffers buffers)
   {
     ParentIterator = parentIterator;
-    // Sized to match the iterator's path pool (maxBatchSize + 5), which caps the number of paths.
-    Paths = new ListBounded<MCGSPath>(maxBatchSize + 5);
-    NNPaths = new ListBounded<MCGSPath>(maxBatchSize);
- }
+    Paths = buffers.Paths;
+    NNPaths = buffers.NNPaths;
+    PendingDroppedVisits = buffers.PendingDroppedVisits;
+  }
 
 
   /// <summary>

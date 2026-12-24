@@ -172,10 +172,10 @@ public class GameEngineCeresMCGSInProcess : GameEngine
   public WorkerPool<ExtendPathsWorkerInfo>[] SelectWorkerPools = new WorkerPool<ExtendPathsWorkerInfo>[2];
 
   /// <summary>
-  /// Per-iterator pools of path visit slots. Owned here (rather than by the per-search
-  /// MCGSEngine) so the multi-megabyte buffers are allocated once and reused by every search.
+  /// Working storage of the iterators. Owned here (rather than by the per-search
+  /// MCGSEngine) so it is allocated once and reused by every search.
   /// </summary>
-  public ArraySegmentPool<MCGSPathVisit>[] PathVisitPools = new ArraySegmentPool<MCGSPathVisit>[2];
+  public MCGSIteratorBuffers[] IteratorBuffers = new MCGSIteratorBuffers[2];
 
   /// <summary>
   /// Per-evaluator neural network input batches. Owned here (rather than by the per-search
@@ -663,9 +663,9 @@ public class GameEngineCeresMCGSInProcess : GameEngine
     }
 
     // Append search result information to log file (if any).
-    StringWriter dumpInfo = new();
     if (SearchLogFileName != null)
     {
+      StringWriter dumpInfo = new();
       result.Search.Manager.DumpFullInfo(result.BestMoveInfo, result.Search.SearchRootNode,
                                          result.Search.Manager.LastGameLimitInputs,
                                          dumpInfo, CurrentGameID);
@@ -1067,7 +1067,7 @@ public class GameEngineCeresMCGSInProcess : GameEngine
 
     ResolveProbeSourceIfNeeded();
     Search.ResolvedProbeSource = resolvedProbeSource;
-    Search.Search(Evaluators, reuseGraph, SelectWorkerPools, PathVisitPools, ReusableNNBatches,
+    Search.Search(Evaluators, reuseGraph, SelectWorkerPools, IteratorBuffers, ReusableNNBatches,
                   SelectParams, SearchParams, GameLimitManager,
                   curPositionAndMoves, searchLimit, verbose, lastSearchStartTime,
                   gameMoveHistory, callback, null, isFirstMoveOfGame,
@@ -1170,8 +1170,8 @@ public class GameEngineCeresMCGSInProcess : GameEngine
     Evaluators = null;
     SelectWorkerPools[0]?.Dispose();
     SelectWorkerPools[1]?.Dispose();
-    PathVisitPools[0] = null;
-    PathVisitPools[1] = null;
+    IteratorBuffers[0] = null;
+    IteratorBuffers[1] = null;
     ReusableNNBatches[0]?.Shutdown();
     ReusableNNBatches[1]?.Shutdown();
     ReusableNNBatches[0] = null;

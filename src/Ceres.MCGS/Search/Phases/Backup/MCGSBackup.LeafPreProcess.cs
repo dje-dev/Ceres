@@ -42,7 +42,7 @@ public partial class MCGSBackup
   /// Paths being processed by the current PreparePathsForBackup call. Held in a field (rather
   /// than captured) so the loop delegate below can be allocated once instead of per batch.
   /// Safe as instance state because at most one iterator is in its backup phase at a time
-  /// (enforced by PhaseCoordinator), the same assumption cachedPathsBuffer already relies on.
+  /// (enforced by PhaseCoordinator).
   /// </summary>
   private ListBounded<MCGSPath> leafPrepPaths;
 

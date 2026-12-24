@@ -133,13 +133,11 @@ public partial class MCGSEngine
   public WorkerPool<ExtendPathsWorkerInfo>[] SelectWorkerPools;
 
   /// <summary>
-  /// Per-iterator pools of MCGSPathVisit slots, owned by the caller (typically the game engine)
-  /// and therefore reused across successive searches. Each pool is a multi-megabyte fixed-size
-  /// inline buffer, so allocating one per search would put a large object on the LOH every move.
-  /// Null if the caller does not supply pools (in which case each iterator allocates its own).
-  /// Indexed by iterator ID exactly as SelectWorkerPools.
+  /// Working storage of the iterators, owned by the caller (typically the game engine)
+  /// and therefore reused across successive searches (indexed by iterator ID as is SelectWorkerPools).
+  /// Null if the caller does not supply it (in which case new storage is created for each iterator).
   /// </summary>
-  public ArraySegmentPool<MCGSPathVisit>[] PathVisitPools;
+  public MCGSIteratorBuffers[] IteratorBuffers;
 
   internal int nextBatchID;
 
@@ -168,7 +166,7 @@ public partial class MCGSEngine
                     WorkerPool<ExtendPathsWorkerInfo>[] selectWorkerPools,
                     Graph graph,
                     GraphRootToSearchRootNodeInfo[] searchRootPathFromGraphRoot,
-                    ArraySegmentPool<MCGSPathVisit>[] pathVisitPools = null)
+                    MCGSIteratorBuffers[] iteratorBuffers = null)
   {
     Manager = manager;
 
@@ -183,7 +181,7 @@ public partial class MCGSEngine
     Graph.PTBMaxRepDrawFraction = manager.ParamsSearch.PseudoTranspositionBlendingMaxRepDrawFraction;
     Strategy = new MCGSStrategyPUCT(this);
     SelectWorkerPools = selectWorkerPools;
-    PathVisitPools = pathVisitPools;
+    IteratorBuffers = iteratorBuffers;
     QRecalculator = new BottomUpQRecalculator(this);
     QPropagator = new SelectiveQPropagator(this);
 
@@ -473,26 +471,27 @@ public partial class MCGSEngine
 
 
   /// <summary>
-  /// Returns the pool of MCGSPathVisit slots to be used by the iterator with specified ID,
-  /// taken from the caller-owned (search-spanning) set if available, else newly created.
-  /// A recycled pool is fully reset first so no references from the prior search remain live.
+  /// Returns the working storage to be used by the iterator with specified ID,
+  /// taken from the caller-owned (search-spanning) set if available and of suitable size, else newly created.
   /// </summary>
   /// <param name="iteratorID"></param>
-  internal ArraySegmentPool<MCGSPathVisit> GetPathVisitPool(int iteratorID)
+  MCGSIteratorBuffers GetIteratorBuffers(int iteratorID)
   {
-    if (PathVisitPools == null || iteratorID >= PathVisitPools.Length)
+    int maxBatchSize = Manager.ParamsSearch.Execution.MaxBatchSize;
+    if (IteratorBuffers == null)
     {
-      return new ArraySegmentPool<MCGSPathVisit>();
+      return new MCGSIteratorBuffers(maxBatchSize);
     }
 
-    ArraySegmentPool<MCGSPathVisit> pool = PathVisitPools[iteratorID];
-    if (pool == null)
+    MCGSIteratorBuffers buffers = IteratorBuffers[iteratorID];
+    if (buffers == null || buffers.MaxBatchSize != maxBatchSize)
     {
-      return PathVisitPools[iteratorID] = new ArraySegmentPool<MCGSPathVisit>();
+      return IteratorBuffers[iteratorID] = new MCGSIteratorBuffers(maxBatchSize);
     }
 
-    pool.Reset();
-    return pool;
+    // Normally a no-op, but the prior search might have ended abnormally (without disposing its iterators).
+    buffers.ReleaseReferences();
+    return buffers;
   }
 
 
@@ -509,7 +508,7 @@ public partial class MCGSEngine
     int firstIteratorID = 0;
     int secondIteratorID = 1;
 
-    iterator0 = new(this, firstIteratorID, Manager.EvaluatorNN0, GetPathVisitPool(firstIteratorID));
+    iterator0 = new(this, firstIteratorID, Manager.EvaluatorNN0, GetIteratorBuffers(firstIteratorID));
 
     if (!SearchRootNode.IsEvaluated)
     {
@@ -546,10 +545,12 @@ public partial class MCGSEngine
     }
 
     iterator1 = null;
-    if (Manager.ParamsSearch.Execution.DualOverlappedIterators && ShouldContinue())
+    if (Manager.ParamsSearch.Execution.DualOverlappedIterators
+     && SearchRootNode.N < hardMaxRootN
+     && ShouldContinue())
     {
       MCGSEvaluatorNeuralNet evaluator1ToUse = Manager.ParamsSearch.Execution.DualEvaluators ? Manager.EvaluatorNN1 : Manager.EvaluatorNN0;
-      iterator1 = new MCGSIterator(this, secondIteratorID, evaluator1ToUse, GetPathVisitPool(secondIteratorID));
+      iterator1 = new MCGSIterator(this, secondIteratorID, evaluator1ToUse, GetIteratorBuffers(secondIteratorID));
 
       startedOverlapping = true;
 
@@ -655,7 +656,7 @@ public partial class MCGSEngine
       false, Manager.ParamsSearch.ValueTemperature, Manager.ParamsSearch.EnableState,
       null, null, Manager.EvaluatorNN0.EngineIsWhite);
 
-    MCGSIterator iterator = new MCGSIterator(this, 0, evaluatorNN);
+    MCGSIterator iterator = new MCGSIterator(this, 0, evaluatorNN, new MCGSIteratorBuffers(maxBatchSize));
     iterator.CPUCTMultiplier = cpuctMultiplier;
     iterator.DisableTranspositionSufficiencyStop = disableTranspositionSufficiencyStop;
     return iterator;

@@ -75,8 +75,6 @@ public sealed class EvaluatorSyzygy
     {
       throw new NotImplementedException();
     }
-
-    NumHits.Initialize();
   }
 
 

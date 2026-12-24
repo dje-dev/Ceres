@@ -23,6 +23,8 @@ namespace Ceres.Base.Threading
   /// <summary>
   /// Data structure that efficiently accumulates long counts
   /// which are incremented by potentially multiple concurrent threads.
+  ///
+  /// The storage (16 KB) is allocated when first needed, so no memory is used unless something is counted.
   /// </summary>
   public struct AccumulatorMultithreaded
   {
@@ -44,7 +46,7 @@ namespace Ceres.Base.Threading
 
 
     /// <summary>
-    /// Initializes for use.
+    /// Resets the count to zero, allocating the storage immediately (optional, since Add will do so if needed).
     /// </summary>
     public void Initialize()
     {
@@ -59,6 +61,12 @@ namespace Ceres.Base.Threading
     /// <param name="randomValue">any pseudorandom value (used to distribute across buckets)</param>
     public void Add(long increment, int randomValue)
     {
+      if (accumulators == null)
+      {
+        // Possibly another thread does the same at this moment, all must use whichever array was set first.
+        Interlocked.CompareExchange(ref accumulators, new long[NUM_BUCKETS * NUM_PER_BUCKET], null);
+      }
+
       int index = (int)((uint)randomValue % NUM_BUCKETS);
       Interlocked.Add(ref accumulators[index * NUM_PER_BUCKET], increment);
     }

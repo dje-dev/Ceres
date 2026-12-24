@@ -176,6 +176,7 @@ public class NNEvaluatorTensorRT : NNEvaluator
   // Shared call-level input staging buffers (allocated lazily / grown on demand by EnsureInputBuffers)
   private byte[] squareByteBuffer;
   private Half[] inputHalfBuffer;
+  private int inputBuffersCapacity; // number of positions
   private int maxBatchSize;
 
   // Thread-static output buffer for parallel multi-GPU processing.
@@ -549,7 +550,7 @@ public class NNEvaluatorTensorRT : NNEvaluator
     hasQDeviation = qDevLowerSize > 0 && qDevUpperSize > 0;
 
     // Call-level input staging buffers (squareByteBuffer / inputHalfBuffer) are allocated
-    // lazily and grown on demand to the actual per-call batch size via EnsureInputBuffers,
+    // lazily and grown on demand according to the actual per-call batch size via EnsureInputBuffers,
     // rather than pre-sized to the (soft) maxBatchSize. This way a large softMaxBatchSize
     // headroom costs no host memory unless/until a batch that large actually arrives — the
     // common case (search MaxBatchSize == 1024) never materializes the 4096-sized buffers.
@@ -716,30 +717,33 @@ public class NNEvaluatorTensorRT : NNEvaluator
 
   /// <summary>
   /// Ensures the call-level input staging buffers are large enough to hold numPos positions,
-  /// growing them on demand (grow-only; never shrinks). Sized to the actual batch rather than
+  /// growing them on demand (grow-only; never shrinks). Sized according to the batches seen rather than
   /// the (soft) maxBatchSize so the softMaxBatchSize headroom costs no host memory until a batch
   /// that large actually arrives. Mirrors the constructor's by-net-type / by-input-type allocation.
   /// Must be called single-threaded at the top of an evaluation, before any input fill or the
   /// (parallel) sub-batch handler runs.
+  ///
+  /// The capacity is at least doubled, because batches become larger little by little during a search.
+  /// Growing only to the size of the current batch would discard a buffer of up to several megabytes
+  /// again and again (hundreds of megabytes in total, causing garbage collections of generation 2).
   /// </summary>
   private void EnsureInputBuffers(int numPos)
   {
+    if (numPos <= inputBuffersCapacity)
+    {
+      return;
+    }
+
+    inputBuffersCapacity = Math.Max(numPos, Math.Min(maxBatchSize, 2 * inputBuffersCapacity));
+
     if (NetType == ONNXNetExecutor.NetTypeEnum.TPG)
     {
-      int squareBytes = numPos * 64 * TPGRecord.BYTES_PER_SQUARE_RECORD;
-      if (squareByteBuffer == null || squareByteBuffer.Length < squareBytes)
-      {
-        squareByteBuffer = new byte[squareBytes];
-      }
+      squareByteBuffer = new byte[inputBuffersCapacity * 64 * TPGRecord.BYTES_PER_SQUARE_RECORD];
     }
 
     if (!useByteInputs)
     {
-      int halfElems = numPos * inputElementsPerPosition;
-      if (inputHalfBuffer == null || inputHalfBuffer.Length < halfElems)
-      {
-        inputHalfBuffer = new Half[halfElems];
-      }
+      inputHalfBuffer = new Half[inputBuffersCapacity * inputElementsPerPosition];
     }
   }
 

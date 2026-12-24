@@ -296,7 +296,7 @@ public partial class MCGSManager : IDisposable
 
     if (Engine.SearchRootNode.N > 1 && Engine.SearchRootNode.NumEdgesExpanded > 0)
     {
-      GEdge edgeBestEdge = Engine.SearchRootNode.EdgesSorted(n => -n.N)[0];
+      GEdge edgeBestEdge = Engine.SearchRootNode.EdgeWithMaxValue(static e => e.N);
       if (edgeBestEdge.Type == GEdgeStruct.EdgeType.ChildEdge)
       {
         using (new NodeLockBlock(edgeBestEdge.ChildNode))

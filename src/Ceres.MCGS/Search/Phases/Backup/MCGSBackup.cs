@@ -14,15 +14,12 @@
 #region Using directives
 
 using System;
-using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
-using System.Threading;
-using System.Threading.Tasks;
 
 using Ceres.Base.DataTypes;
-using Ceres.Base.Math;
 using Ceres.Base.Misc;
+using Ceres.Base.Threading;
 using Ceres.MCGS.Graphs.GEdgeHeaders;
 using Ceres.MCGS.Graphs.GNodes;
 using Ceres.MCGS.Search.Coordination;
@@ -43,20 +40,13 @@ public partial class MCGSBackup
   public readonly MCGSEngine Engine;
 
   /// <summary>
-  /// Cached array of tasks for parallel backup to avoid allocations.
+  /// State of the current BackupAllParallelReduction call. Held in fields (rather than captured) so that the
+  /// loop delegate can be allocated once instead of per batch (see also leafPrepPaths).
   /// </summary>
-  private Task[] cachedBackupTasks;
-
-  /// <summary>
-  /// Cached buffer into which the paths queue is snapshotted for parallel backup
-  /// (so PathsSet.Paths is left intact, identical to single-threaded mode).
-  /// </summary>
-  private MCGSPath[] cachedPathsBuffer;
-
-  /// <summary>
-  /// Index of next path in cachedPathsBuffer to be claimed by a backup worker.
-  /// </summary>
-  private int nextPathIndex;
+  private ListBounded<MCGSPath> parallelBackupPaths;
+  private MCGSSelectBackupStrategyBase parallelBackupStrategy;
+  private int parallelBackupIteratorID;
+  private readonly Action<int, int> backupPathsInRangeAction;
 
   /// <summary>
   /// Number of paths a backup worker claims per interlocked update.
@@ -85,13 +75,7 @@ public partial class MCGSBackup
     Engine = mcgsCoordinator;
     trackLeafValueVolatility = mcgsCoordinator.Manager.ParamsSearch.TrackLeafValueVolatility;
     applyLeafNodeUpdatesAtIndexAction = i => ApplyLeafNodeUpdates(leafPrepPaths[i]);
-
-    if (mcgsCoordinator.Manager.ParamsSearch.Execution.BackupMode == BackupMethodEnum.ReductionMultiThread)
-    {
-      // Allocate cached arrays for multi-threaded backup.
-      cachedBackupTasks = new Task[MAX_BACKUP_THREADS];
-      cachedPathsBuffer = new MCGSPath[mcgsCoordinator.Manager.ParamsSearch.Execution.MaxBatchSize + 5];
-    }
+    backupPathsInRangeAction = BackupPathsInRange;
   }
 
 
@@ -142,15 +126,15 @@ public partial class MCGSBackup
   /// Starts prefetching for the paths at the beginning of a chunk
   /// (which no earlier path of the chunk could have prefetched).
   /// </summary>
-  private void PrefetchChunkStart(int chunkStart, int chunkEnd)
+  private static void PrefetchChunkStart(ListBounded<MCGSPath> paths, int chunkStart, int chunkEnd)
   {
     for (int i = chunkStart; i < Math.Min(chunkEnd, chunkStart + SlotsPrefetchDistance); i++)
     {
-      cachedPathsBuffer[i].PrefetchSlotsForBackup();
+      paths[i].PrefetchSlotsForBackup();
     }
     for (int i = chunkStart; i < Math.Min(chunkEnd, chunkStart + GraphPrefetchDistance); i++)
     {
-      cachedPathsBuffer[i].PrefetchGraphForBackup();
+      paths[i].PrefetchGraphForBackup();
     }
   }
 
@@ -158,9 +142,9 @@ public partial class MCGSBackup
   /// <summary>
   /// Runs backup of all paths in paths using multi-threaded reduction strategy.
   ///
-  /// The queue is snapshotted (not drained) so that post-backup readers see the
-  /// same state regardless of which backup mode was used; workers claim paths
-  /// from the snapshot via an interlocked index.
+  /// Backup order is immaterial: BackupReduced serializes each level under the parent's
+  /// NodeLockBlock and the path which drives a visit's counter to zero merges the
+  /// accumulated contributions of the others, so any interleaving yields the same result.
   /// </summary>
   /// <param name="paths"></param>
   /// <param name="strategy"></param>
@@ -171,46 +155,24 @@ public partial class MCGSBackup
   {
     PreparePathsForBackup(paths);
 
-    int numPaths = 0;
-    foreach (MCGSPath path in paths)
-    {
-      if (numPaths == cachedPathsBuffer.Length)
-      {
-        Array.Resize(ref cachedPathsBuffer, cachedPathsBuffer.Length * 2);
-      }
-      cachedPathsBuffer[numPaths++] = path;
-    }
-    nextPathIndex = 0;
+    parallelBackupPaths = paths;
+    parallelBackupStrategy = strategy;
+    parallelBackupIteratorID = iterator.IteratorID;
 
-    int numBackupThreads = MaxConcurrentThreadsForPaths(iterator.numAllocatedPaths.Value);
-
-    if (numBackupThreads == 1)
-    {
-      // Run inline: with a single worker the Tasks (and the closure capturing their arguments)
-      // are pure overhead, as is the round trip through the thread pool.
-      BackupWorkerLoop(numPaths, strategy, iterator);
-    }
-    else
-    {
-      for (int i = 0; i < numBackupThreads; i++)
-      {
-        cachedBackupTasks[i] = Task.Run(() => BackupWorkerLoop(numPaths, strategy, iterator));
-      }
-
-      Task.WaitAll(cachedBackupTasks.AsSpan(0, numBackupThreads));
-    }
+    // Bigger trees have more depth, more memory access latency, need more threads.
+    int pathsPerThread = Engine.SearchRootNode.N > 1_000_000 ? 30 : 50;
+    ParallelUtils.ForRange(0, paths.Count, pathsPerThread, backupPathsInRangeAction, MAX_BACKUP_THREADS, PATH_CLAIM_CHUNK);
 
 #if DEBUG
-    for (int i = 0; i < numPaths; i++)
+    foreach (MCGSPath p in paths)
     {
-      foreach (MCGSPathVisitMember visit in cachedPathsBuffer[i].PathVisitsLeafToRoot)
+      foreach (MCGSPathVisitMember visit in p.PathVisitsLeafToRoot)
       {
         if (!visit.PathVisitRef.ParentChildEdge.ParentNode.IsSearchRoot) // accumulation not done at root
         {
           // Dump details before asserting (aids diagnosis of select/backup ledger bugs).
           if (visit.PathVisitRef.NumVisitsAttemptedPendingBackup != 0 || visit.PathVisitRef.NumVisitsAttempted <= 0)
           {
-            MCGSPath p = cachedPathsBuffer[i];
             Console.WriteLine($"[LEDGER] pend={visit.PathVisitRef.NumVisitsAttemptedPendingBackup} "
                             + $"att={visit.PathVisitRef.NumVisitsAttempted} acc={visit.PathVisitRef.NumVisitsAccepted} "
                             + $"pathID={p.PathID} reason={p.TerminationReason} pathLen={p.NumVisitsInPath} "
@@ -225,66 +187,36 @@ public partial class MCGSBackup
 #endif
   }
 
-  private int MaxConcurrentThreadsForPaths(int numPaths)
-  {
-    // Bigger trees have more depth, more memory access latency, need more threads.
-    int PATHS_PER_THREAD = Engine.SearchRootNode.N > 1_000_000 ? 30 : 50;
-    return (int)MathHelpers.Bounded(numPaths / PATHS_PER_THREAD, 1, MAX_BACKUP_THREADS);
-  }
-
-
   /// <summary>
-  /// Worker loop for multi-threaded reduction backup; claims successive chunks of paths
-  /// from cachedPathsBuffer until all numPaths have been claimed.
-  ///
-  /// Backup order is immaterial: BackupReduced serializes each level under the parent's
-  /// NodeLockBlock and the path which drives a visit's counter to zero merges the
-  /// accumulated contributions of the others, so any interleaving yields the same result.
+  /// Backs up a subset of the paths (invoked by the worker threads of BackupAllParallelReduction).
   /// </summary>
-  /// <param name="numPaths"></param>
-  /// <param name="strategy"></param>
-  /// <param name="iterator"></param>
-  private void BackupWorkerLoop(int numPaths,
-                                MCGSSelectBackupStrategyBase strategy,
-                                MCGSIterator iterator)
+  /// <param name="start"></param>
+  /// <param name="end"></param>
+  private void BackupPathsInRange(int start, int end)
   {
-    while (true)
+    ListBounded<MCGSPath> paths = parallelBackupPaths;
+
+    bool prefetch = MCGSParamsFixed.PrefetchBackupLookahead && Prefetcher.IsPrefetchSupported;
+    if (prefetch)
     {
-      // Claim [chunkStart, chunkEnd), the block this add just reserved for this worker.
-      int chunkEnd = Interlocked.Add(ref nextPathIndex, PATH_CLAIM_CHUNK);
-      int chunkStart = chunkEnd - PATH_CLAIM_CHUNK;
-      if (chunkStart >= numPaths)
-      {
-        return;
-      }
+      PrefetchChunkStart(paths, start, end);
+    }
 
-      if (chunkEnd > numPaths)
-      {
-        chunkEnd = numPaths; // final chunk, partially past the end of the batch
-      }
-
-      bool prefetch = MCGSParamsFixed.PrefetchBackupLookahead && Prefetcher.IsPrefetchSupported;
+    for (int pathIndex = start; pathIndex < end; pathIndex++)
+    {
       if (prefetch)
       {
-        PrefetchChunkStart(chunkStart, chunkEnd);
-      }
-
-      for (int pathIndex = chunkStart; pathIndex < chunkEnd; pathIndex++)
-      {
-        if (prefetch)
+        if (pathIndex + SlotsPrefetchDistance < end)
         {
-          if (pathIndex + SlotsPrefetchDistance < chunkEnd)
-          {
-            cachedPathsBuffer[pathIndex + SlotsPrefetchDistance].PrefetchSlotsForBackup();
-          }
-          if (pathIndex + GraphPrefetchDistance < chunkEnd)
-          {
-            cachedPathsBuffer[pathIndex + GraphPrefetchDistance].PrefetchGraphForBackup();
-          }
+          paths[pathIndex + SlotsPrefetchDistance].PrefetchSlotsForBackup();
         }
-
-        BackupReduced(strategy, cachedPathsBuffer[pathIndex], iterator.IteratorID);
+        if (pathIndex + GraphPrefetchDistance < end)
+        {
+          paths[pathIndex + GraphPrefetchDistance].PrefetchGraphForBackup();
+        }
       }
+
+      BackupReduced(parallelBackupStrategy, paths[pathIndex], parallelBackupIteratorID);
     }
   }
 

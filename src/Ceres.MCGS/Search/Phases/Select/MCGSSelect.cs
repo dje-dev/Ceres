@@ -2153,10 +2153,18 @@ public class MCGSSelect
   {
     int numInFlightAllIteratorsThisEdge = childEdge.NumInFlight0 + childEdge.NumInFlight1;
     bool weAreOnlyInFlightOnThisEdge = numInFlightAllIteratorsThisEdge == numVisitsThisPath;
-    if (!weAreOnlyInFlightOnThisEdge)
+
+    // An earlier visit along this edge may even have been backed up already, although the child still has N == 0.
+    // This happens if batches are backed up out of order (see ParamsSearchExecution.AllowOutOfOrderBatches):
+    // the batch which created the child, and will add its first visit, is then still outstanding in the other iterator.
+    // (Draws by repetition do not count because they are associated only with the edge.)
+    bool wasAlreadyVisitedViaThisEdge = childEdge.N > childEdge.NDrawByRepetition;
+
+    if (!weAreOnlyInFlightOnThisEdge || wasAlreadyVisitedViaThisEdge)
     {
-      // We (or the other iterator) are already visiting along this edge.
-      // Since there is only one leaf available, don't allow this or subsequent to visit again.
+      // We (or the other iterator) are already visiting along this edge, or have done so before.
+      // Since there is only one leaf available, don't allow this or subsequent to visit again
+      // (otherwise the N of the edge would ultimately exceed the N of the child).
       terminationReason = MCGSPathTerminationReason.Abort;
       numVisitsToAccept = 0;
     }

@@ -88,6 +88,17 @@ public partial class MCGSIterator : IDisposable
   public BackupMethodEnum BackupMode;
 
   /// <summary>
+  /// Mode to be used when processing transpositions.
+  /// </summary>
+  internal readonly PathMode PathMode;
+
+  /// <summary>
+  /// Working storage, possibly recycled from a prior search.
+  /// The pools below are also part of this storage.
+  /// </summary>
+  readonly MCGSIteratorBuffers buffers;
+
+  /// <summary>
   /// Pool of slots to be used for MCGSPathVisit structs.
   /// </summary>
   internal readonly ArraySegmentPool<MCGSPathVisit> pathVisitPool;
@@ -126,7 +137,7 @@ public partial class MCGSIterator : IDisposable
   internal PaddedInt32 numAllocatedPaths;
 
   /// <summary>
-  /// Per-iterator pool of MGMoveList snapshots, reused across batches to avoid the per-new-node
+  /// Pool of MGMoveList snapshots, reused across batches to avoid the per-new-node
   /// allocation of an MGMoveList (and its MGMove[]) when retaining a generated move list for a
   /// newly created node (see AllocatedMoveListSnapshot / MCGSSelect.DoNewlyCreatedNode). Sized
   /// to the path pool capacity (a snapshot is taken at most once per allocated path) and reset
@@ -165,18 +176,9 @@ public partial class MCGSIterator : IDisposable
   internal MCGSPath AllocatedPath(int? initialNumSlots = null)
   {
     int pathIndex = Interlocked.Increment(ref numAllocatedPaths.Value) - 1;
-    
-    MCGSPath thisPath;   
-    if (paths[pathIndex] == null)
-    {
-      thisPath = paths[pathIndex] = new MCGSPath(this);
-    }
-    else
-    {
-      thisPath = paths[pathIndex];
-      thisPath.Reinitialize();
-    }
 
+    MCGSPath thisPath = paths[pathIndex] ??= new MCGSPath();
+    thisPath.Reinitialize(this);
     thisPath.PathID = pathIndex;
     thisPath.slots = pathVisitPool.AllocateSegment(initialNumSlots);
 
@@ -185,7 +187,7 @@ public partial class MCGSIterator : IDisposable
   }
 
   /// <summary>
-  /// Returns a pooled MGMoveList holding an exactly-usable copy of the given source moves,
+  /// Returns a pooled MGMoveList holding a copy of the given source moves,
   /// reused across batches to avoid allocating a fresh MGMoveList (and MGMove[]) per newly
   /// created node. Lock-free (Interlocked slot reservation), mirroring AllocatedPath; safe for
   /// the parallel select workers. The pool is reset each batch in ResetPaths.
@@ -194,13 +196,8 @@ public partial class MCGSIterator : IDisposable
   {
     int index = Interlocked.Increment(ref numMoveListSnapshotsAllocated.Value) - 1;
 
-    MGMoveList list = moveListSnapshotPool[index];
-    if (list == null)
-    {
-      list = moveListSnapshotPool[index] = new MGMoveList(source.NumMovesUsed);
-    }
-
-    // Copy reuses the backing array when large enough (else grows it once and keeps it pooled).
+    // The default capacity suffices for almost all positions. Otherwise Copy enlarges the list (which stays pooled).
+    MGMoveList list = moveListSnapshotPool[index] ??= new MGMoveList();
     list.Copy(source);
     return list;
   }
@@ -218,10 +215,8 @@ public partial class MCGSIterator : IDisposable
   /// <param name="engine"></param>
   /// <param name="iteratorID"></param>
   /// <param name="evaluatorNN"></param>
-  /// <param name="pathVisitPool">optionally a (recycled) pool to use for path visit slots,
-  /// otherwise a new pool is created</param>
-  public MCGSIterator(MCGSEngine engine, int iteratorID, MCGSEvaluatorNeuralNet evaluatorNN,
-                      ArraySegmentPool<MCGSPathVisit> pathVisitPool = null)
+  /// <param name="buffers">working storage, for the exclusive use of this iterator until it is disposed</param>
+  public MCGSIterator(MCGSEngine engine, int iteratorID, MCGSEvaluatorNeuralNet evaluatorNN, MCGSIteratorBuffers buffers)
   {
     Engine = engine;
     Manager = engine.Manager;
@@ -230,12 +225,13 @@ public partial class MCGSIterator : IDisposable
     EvaluatorNN = evaluatorNN;
     this.backupStrategy = new MCGSStrategyPUCT(engine);
 
-    int maxBatchSize = Engine.Manager.ParamsSearch.Execution.MaxBatchSize;
-    PathsSet = new(this, maxBatchSize);
-    paths = new MCGSPath[maxBatchSize + 5];
-    moveListSnapshotPool = new MGMoveList[maxBatchSize + 5];
+    PathMode = Manager.ParamsSearch.PathTranspositionMode;
 
-    this.pathVisitPool = pathVisitPool ?? new ArraySegmentPool<MCGSPathVisit>();
+    this.buffers = buffers;
+    PathsSet = new MCGSPathsSet(this, buffers);
+    paths = buffers.PathPool;
+    moveListSnapshotPool = buffers.MoveListSnapshotPool;
+    pathVisitPool = buffers.PathVisitPool;
   }
 
 
@@ -250,12 +246,7 @@ public partial class MCGSIterator : IDisposable
     }
 
     PathsSet.Dispose();
-
-    // Release any object references (paths, edges and thus their graph, move lists) still
-    // embedded in the path visit slots. Required because the pool may be recycled by a
-    // subsequent search, in which case stale slots would otherwise keep this search's
-    // graph reachable indefinitely.
-    pathVisitPool.Reset();
+    buffers.ReleaseReferences();
 
     // NOTE: EvaluatorNN is intentionally NOT disposed here. It is owned by MCGSManager
     // (exposed as EvaluatorNN0/EvaluatorNN1) and, in the non-dual-evaluator case, the same

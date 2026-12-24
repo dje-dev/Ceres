@@ -799,7 +799,7 @@ public partial class MCGSManager : IDisposable
 
     TimingStats stats = new();
 
-    using (new TimingBlock($"MCGS SEARCH {searchLimit}", stats, TimingBlock.LoggingType.None))
+    using (new TimingBlock("MCGS SEARCH", stats, TimingBlock.LoggingType.None))
     {
       int batchNum = 0;
 

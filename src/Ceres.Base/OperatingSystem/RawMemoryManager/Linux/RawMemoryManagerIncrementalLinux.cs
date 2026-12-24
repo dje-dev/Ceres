@@ -39,6 +39,20 @@ namespace Ceres.Base.OperatingSystem
     /// On by default; can be disabled without rebuilding by setting the environment variable CERES_THP=0.
     /// </summary>
     public static readonly bool UseTransparentHugePages = System.Environment.GetEnvironmentVariable("CERES_THP") != "0";
+
+
+    /// <summary>
+    /// Updates statistics to reflect the allocation of additional memory.
+    /// </summary>
+    /// <param name="numBytes"></param>
+    internal static void RecordAllocated(long numBytes)
+    {
+      long newBytesAllocated = Interlocked.Add(ref BytesCurrentlyAllocated, numBytes);
+      if (newBytesAllocated > MaxBytesAllocated)
+      {
+        MaxBytesAllocated = newBytesAllocated;
+      }
+    }
   }
 
   /// <summary>
@@ -91,6 +105,13 @@ namespace Ceres.Base.OperatingSystem
     /// </summary>
     internal static bool USE_TRANSPARENT_HUGE_PAGES => RawMemoryManagerIncrementalLinuxStats.UseTransparentHugePages;
 
+    /// <summary>
+    /// Reservations up to this size (three huge pages, of which one or two are only safety margin) use ordinary pages.
+    ///
+    /// The first access to a huge page has to clear all 2 MB of it. This pays off only if a substantial
+    /// part is going to be used, and otherwise can take longer than searching the few nodes of such a small graph.
+    /// </summary>
+    const long MAX_BYTES_ORDINARY_PAGES = 3 * PAGE_SIZE;
 
     static bool largePageAllocationEverFailed = false;
 
@@ -118,6 +139,14 @@ namespace Ceres.Base.OperatingSystem
 
       // We overreserve by one PAGE_SIZE since the OS may not allow partial page allocation
       NumBytesReserved = RoundToHugePageSize(numItems * sizeof(T) + PAGE_SIZE);
+
+      if (!useLargePages && ReleasedMemoryRegions.TryTake(NumBytesReserved, out MemoryRegion releasedRegion))
+      {
+        rawMemoryPointer = (void*)releasedRegion.Address;
+        numBytesAllocated = releasedRegion.NumBytesAllocated;
+        RawMemoryManagerIncrementalLinuxStats.RecordAllocated(numBytesAllocated);
+        return;
+      }
 
       int mapFlags = LinuxAPI.MAP_NORESERVE | LinuxAPI.MAP_PRIVATE | LinuxAPI.MAP_ANONYMOUS;
 
@@ -158,7 +187,7 @@ namespace Ceres.Base.OperatingSystem
       // Reflects the mapping which actually succeeded, not merely what the caller requested.
       usesLargePages = attemptedLargePages;
 
-      if (USE_TRANSPARENT_HUGE_PAGES)
+      if (USE_TRANSPARENT_HUGE_PAGES && NumBytesReserved > MAX_BYTES_ORDINARY_PAGES)
       {
         // Advisory only: failure (no THP support, or THP set to "never") is expected on some
         // systems and simply leaves the range on ordinary pages, so the result is ignored.
@@ -205,11 +234,7 @@ namespace Ceres.Base.OperatingSystem
         // Publish the new committed size only after mprotect has succeeded.
         Volatile.Write(ref numBytesAllocated, newBytesAllocated);
 
-        Interlocked.Add(ref RawMemoryManagerIncrementalLinuxStats.BytesCurrentlyAllocated, bytesNewlyCommitted);
-        if (RawMemoryManagerIncrementalLinuxStats.BytesCurrentlyAllocated > RawMemoryManagerIncrementalLinuxStats.MaxBytesAllocated)
-        {
-          RawMemoryManagerIncrementalLinuxStats.MaxBytesAllocated = RawMemoryManagerIncrementalLinuxStats.BytesCurrentlyAllocated;
-        }
+        RawMemoryManagerIncrementalLinuxStats.RecordAllocated(bytesNewlyCommitted);
       }
     }
 
@@ -217,6 +242,11 @@ namespace Ceres.Base.OperatingSystem
 
     public void Dispose()
     {
+      if (rawMemoryPointer == null)
+      {
+        throw new Exception("Internal error: Dispose should be called only once");
+      }
+
       // Hand the committed pages back in modest slices before unmapping. A single munmap of a
       // multi-gigabyte region holds the address-space lock for seconds, during which every other thread
       // which needs to grow a mapping waits; that matters now that a discarded graph is released on a
@@ -224,16 +254,22 @@ namespace Ceres.Base.OperatingSystem
       // and the final munmap of the (now empty) region is quick.
       const long RELEASE_SLICE_BYTES = 256L * 1024 * 1024;
       long committed = Volatile.Read(ref numBytesAllocated);
+      bool contentDiscarded = true;
       for (long offset = 0; offset < committed; offset += RELEASE_SLICE_BYTES)
       {
         long length = System.Math.Min(RELEASE_SLICE_BYTES, committed - offset);
-        LinuxAPI.madvise((byte*)rawMemoryPointer + offset, length, LinuxAPI.MADV_DONTNEED);
+        contentDiscarded &= LinuxAPI.madvise((byte*)rawMemoryPointer + offset, length, LinuxAPI.MADV_DONTNEED) == 0;
       }
 
-      int resultCode = LinuxAPI.munmap(rawMemoryPointer, NumBytesReserved);
-      if (resultCode != 0)
+      // Unmap the region, unless it can be kept for later use.
+      bool isReusable = contentDiscarded && !usesLargePages;
+      if (!isReusable || !ReleasedMemoryRegions.TryAdd(new MemoryRegion((IntPtr)rawMemoryPointer, NumBytesReserved, committed)))
       {
-        throw new Exception($"Virtual memory munmap of size {NumBytesReserved} failed with error {resultCode}");
+        int resultCode = LinuxAPI.munmap(rawMemoryPointer, NumBytesReserved);
+        if (resultCode != 0)
+        {
+          throw new Exception($"Virtual memory munmap of size {NumBytesReserved} failed with error {resultCode}");
+        }
       }
 
       Interlocked.Add(ref RawMemoryManagerIncrementalLinuxStats.BytesCurrentlyAllocated, -numBytesAllocated);

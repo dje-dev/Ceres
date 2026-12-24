@@ -115,8 +115,12 @@ public sealed unsafe class ConcurrentDictionaryFlat<TKey, TValue> : IConcurrentD
   int[] directory;
   int globalDepth;
 
+  /// <summary>
+  /// Information about the segments, allocated in blocks as segments are created. The blocks are small because
+  /// most dictionaries only ever have a few segments (and one is created for every new search graph).
+  /// </summary>
   readonly SegmentInfo[][] segmentInfoBlocks;
-  const int SegmentInfosPerBlock = 4096;
+  const int SegmentInfosPerBlock = 256;
 
   int numSegments;
   bool disposed;
@@ -135,8 +139,9 @@ public sealed unsafe class ConcurrentDictionaryFlat<TKey, TValue> : IConcurrentD
     }
 
     // Just after being split segments may be little more than a third full.
+    // The few extra segments are sufficient for small dictionaries, since segments less than half full are never split.
     maxEntries = System.Math.Max(maxEntries, capacity);
-    maxSegments = (int)(maxEntries / (MaxEntriesPerSegment / 4)) + 64;
+    maxSegments = (int)(maxEntries / (MaxEntriesPerSegment / 4)) + 8;
     memory = new MemoryBufferOS<Line>((long)maxSegments * LinesPerSegment, false, null, false, true);
     lines = (Line*)memory.RawMemory;
     segmentInfoBlocks = new SegmentInfo[maxSegments / SegmentInfosPerBlock + 1][];

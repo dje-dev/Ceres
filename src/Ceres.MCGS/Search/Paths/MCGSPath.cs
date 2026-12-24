@@ -50,14 +50,15 @@ public partial class MCGSPath : IEquatable<MCGSPath>, IComparable<MCGSPath>
   #region Fields
 
   /// <summary>
-  /// The parent iterator which is processing this path.
+  /// The parent iterator which is processing this path
+  /// (null while the path is not in use, see Reinitialize).
   /// </summary>
-  public readonly MCGSIterator Iterator;
+  public MCGSIterator Iterator { get; private set; }
 
   /// <summary>
   /// Mode to be used when processing transpositions.
   /// </summary>
-  public readonly PathMode PathMode;
+  public PathMode PathMode { get; private set; }
 
   /// <summary>
   /// Unique identifying ID (used for debugging)    
@@ -147,14 +148,19 @@ public partial class MCGSPath : IEquatable<MCGSPath>, IComparable<MCGSPath>
   #endregion
 
   /// <summary>
-  /// Resets all fields to default values.
+  /// Resets all fields to default values and assigns the path to the specified iterator.
+  /// Paths are pooled (see MCGSIteratorBuffers), so this takes the place of a constructor. Specifying null
+  /// for the iterator releases all references held by a path which will not be used for now.
   /// 
   /// TODO: consider alternate design 
   ///       (put all the mutable state in a single struct field 
   ///       and reset that struct to default).
   /// </summary>
-  internal void Reinitialize()
+  /// <param name="iterator"></param>
+  internal void Reinitialize(MCGSIterator iterator)
   {
+    Iterator = iterator;
+    PathMode = iterator == null ? default : iterator.PathMode;
     PathID = default;
     slots = default;
     parent = default;
@@ -203,17 +209,6 @@ public partial class MCGSPath : IEquatable<MCGSPath>, IComparable<MCGSPath>
   public ref MCGSPathVisit FirstVisitRef => ref slots[0];
 
   #endregion
-
-
-  /// <summary>
-  /// Constructor for a new (root) path.
-  /// </summary>
-  /// <param name="iterator"></param>
-  public MCGSPath(MCGSIterator iterator)
-  {
-    Iterator = iterator;
-    PathMode = Engine.Manager.ParamsSearch.PathTranspositionMode;
-  }
 
 
   /// <summary>

@@ -15,7 +15,7 @@
 
 using System;
 using System.Threading;
-using System.Threading.Tasks;
+using Ceres.Base.Threading;
 using Ceres.MCGS.Graphs.GNodes;
 
 #endregion
@@ -50,41 +50,39 @@ public unsafe partial class Graph
 
     int samplesToTake = Math.Min(maxSamples, numUsedNodes);
 
-    Parallel.For(0, samplesToTake,
-                 new ParallelOptions { MaxDegreeOfParallelism = 8 },
-                 () => (Random.Shared, totalEntropy: 0d, validSamples: 0),
-                 (i, _, state) =>
-                 {
-                   // Pick a random node index in range [1, numUsedNodes]
-                   // Index 0 is reserved (null node), so start from 1
-                   int nodeIndex = state.Shared.Next(1, numUsedNodes + 1);
+    // Runs serially if there are only few samples.
+    const int SAMPLES_PER_THREAD = 200;
+    const int MAX_THREADS = 8;
+    ParallelUtils.ForRange(0, samplesToTake, SAMPLES_PER_THREAD, (start, end) =>
+    {
+      double rangeEntropy = 0;
+      int rangeValidSamples = 0;
+      for (int i = start; i < end; i++)
+      {
+        // Pick a random node index in range [1, numUsedNodes]
+        // Index 0 is reserved (null node), so start from 1
+        GNode node = this[Random.Shared.Next(1, numUsedNodes + 1)];
 
-                   GNode node = this[nodeIndex];
+        // Skip nodes that are old generation (orphaned)
+        if (node.NodeRef.IsOldGeneration)
+        {
+          continue;
+        }
 
-                   // Skip nodes that are old generation (orphaned)
-                   if (node.NodeRef.IsOldGeneration)
-                   {
-                     return state;
-                   }
+        double entropy = CalcNodeVisitEntropy(node);
+        if (!double.IsNaN(entropy))
+        {
+          rangeEntropy += entropy;
+          rangeValidSamples++;
+        }
+      }
 
-                   double entropy = CalcNodeVisitEntropy(node);
-                   if (!double.IsNaN(entropy))
-                   {
-                     state.totalEntropy += entropy;
-                     state.validSamples++;
-                   }
-
-                   return state;
-                 },
-                 state =>
-                 {
-                   lock (aggregateLock)
-                   {
-                     totalEntropy += state.totalEntropy;
-                   }
-
-                   Interlocked.Add(ref validSamples, state.validSamples);
-                 });
+      lock (aggregateLock)
+      {
+        totalEntropy += rangeEntropy;
+        validSamples += rangeValidSamples;
+      }
+    }, MAX_THREADS);
 
     return validSamples > 0 ? (float)(totalEntropy / validSamples) : 0;
   }
