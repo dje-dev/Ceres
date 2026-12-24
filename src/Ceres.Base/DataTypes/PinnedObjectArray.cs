@@ -38,7 +38,7 @@ namespace Ceres.Base.DataTypes
     {
       int paramCount = parameters.Length;
       pointers = new IntPtr[paramCount];
-      GCHandle[] gcHandleList = new GCHandle[paramCount];
+      gcHandleList = new GCHandle[paramCount];
 
       for (int i = 0; i < paramCount; i++)
       {

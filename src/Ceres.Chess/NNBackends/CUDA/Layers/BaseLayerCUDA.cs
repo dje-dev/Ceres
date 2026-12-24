@@ -89,6 +89,12 @@ namespace Ceres.Chess.NNBackends.CUDA
     /// </summary>
     protected readonly BaseLayerCUDA input_;
 
+    /// <summary>
+    /// If the weights belong to this layer (and thus have to be released by it),
+    /// or are shared with the corresponding layer of another backend (which owns them).
+    /// </summary>
+    protected readonly bool OwnsWeights;
+
     protected const string COMMON_KERNELS_PTX_NAME = @"common_kernels.ptx";
     protected const string FP16_KERNELS_PTX_NAME = @"fp16_kernels.ptx";
 
@@ -120,6 +126,7 @@ namespace Ceres.Chess.NNBackends.CUDA
       input_ = inputLayer;
       LayerIndex = layerIndex;
       Activation = activation;
+      OwnsWeights = parent.ReferenceLayers == null;
 
       LoadKernels();
     }
@@ -411,7 +418,7 @@ namespace Ceres.Chess.NNBackends.CUDA
         throw new NotImplementedException("Unsupported filter size");
       }
 
-      kernelAddBatched.BlockDimensions = new ManagedCuda.VectorTypes.dim3((uint)C / 4, System.Math.Min(System.Math.Max(512 / (uint)C / 4, 1u), (uint)N), 1);
+      kernelAddBatched.BlockDimensions = new ManagedCuda.VectorTypes.dim3((uint)C / 4, System.Math.Min(System.Math.Max(512 / ((uint)C / 4), 1u), (uint)N), 1);
       kernelAddBatched.GridDimensions = new ManagedCuda.VectorTypes.dim3(CUDAUtils.DivUp(N, (int)kernelAddBatched.BlockDimensions.y), batch, 1);
       LaunchKernel(stream, kernelAddBatched, output.DevicePointer, input.DevicePointer, bias.DevicePointer, N, C, stream.Stream.Pointer);
     }
@@ -443,8 +450,8 @@ namespace Ceres.Chess.NNBackends.CUDA
       }
       else
       {
-        kernelSoftmax64.GridDimensions = N;
-        kernelSoftmax64.BlockDimensions = C;
+        kernelSoftmax.GridDimensions = N;
+        kernelSoftmax.BlockDimensions = C;
         LaunchKernel(stream, kernelSoftmax, output.DevicePointer, input.DevicePointer, stream.Stream.Pointer);
         // softmax_kernel < T ><<< N, C, 0, stream >>> (output, input);
       }

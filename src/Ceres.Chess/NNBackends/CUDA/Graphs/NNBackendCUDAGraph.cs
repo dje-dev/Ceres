@@ -84,7 +84,15 @@ namespace Ceres.Chess.NNBackends.CUDA
       exec = default;
       node = default;
       Device.GraphCaptureRWLock.EnterWriteLock();
-      CUDAUtils.Check(DriverAPINativeMethods.Streams.cuStreamBeginCapture(stream.Stream, CUstreamCaptureMode.Local));
+      try
+      {
+        CUDAUtils.Check(DriverAPINativeMethods.Streams.cuStreamBeginCapture(stream.Stream, CUstreamCaptureMode.Local));
+      }
+      catch
+      {
+        Device.GraphCaptureRWLock.ExitWriteLock();
+        throw;
+      }
     }
 
 
@@ -97,10 +105,39 @@ namespace Ceres.Chess.NNBackends.CUDA
     {
       CUgraph graphObj = default;
 
-      CUDAUtils.Check(DriverAPINativeMethods.Streams.cuStreamEndCapture(stream.Stream, ref graphObj));
-      CUDAUtils.Check(DriverAPINativeMethods.GraphManagment.cuGraphInstantiate(ref exec, graphObj, 0));
-      CUDAUtils.Check(DriverAPINativeMethods.GraphManagment.cuGraphDestroy(graphObj));
-      Device.GraphCaptureRWLock.ExitWriteLock();
+      try
+      {
+        CUDAUtils.Check(DriverAPINativeMethods.Streams.cuStreamEndCapture(stream.Stream, ref graphObj));
+        CUDAUtils.Check(DriverAPINativeMethods.GraphManagment.cuGraphInstantiate(ref exec, graphObj, 0));
+        CUDAUtils.Check(DriverAPINativeMethods.GraphManagment.cuGraphDestroy(graphObj));
+      }
+      finally
+      {
+        Device.GraphCaptureRWLock.ExitWriteLock();
+      }
+    }
+
+
+    /// <summary>
+    /// Ends capture after a failure (discarding any operations already captured)
+    /// such that the stream can be used again, and releases the write lock.
+    /// </summary>
+    /// <param name="stream"></param>
+    internal void AbortCaptureGraph(CudaStream stream)
+    {
+      try
+      {
+        // Errors are ignored, because the capture is typically already invalid.
+        CUgraph graphObj = default;
+        if (DriverAPINativeMethods.Streams.cuStreamEndCapture(stream.Stream, ref graphObj) == CUResult.Success)
+        {
+          DriverAPINativeMethods.GraphManagment.cuGraphDestroy(graphObj);
+        }
+      }
+      finally
+      {
+        Device.GraphCaptureRWLock.ExitWriteLock();
+      }
     }
 
 

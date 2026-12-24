@@ -57,13 +57,19 @@ namespace Ceres.Chess.NNBackends.CUDA
     {
       MaxBatchSize = maxBatchSize;
       
-      input_masks_gpu_ = new CudaDeviceVariable<ulong>(maxBatchSize * NUM_INPUT_PLANES * sizeof(ulong));
-      input_val_gpu_ = new CudaDeviceVariable<float>(maxBatchSize * NUM_INPUT_PLANES * sizeof(float));
+      input_masks_gpu_ = new CudaDeviceVariable<ulong>(maxBatchSize * NUM_INPUT_PLANES);
+      input_val_gpu_ = new CudaDeviceVariable<float>(maxBatchSize * NUM_INPUT_PLANES);
 
       InputBoardMasks = new CUDAPinnedMemory<ulong>(maxBatchSize * NUM_INPUT_PLANES, true);
       InputBoardValues = new CUDAPinnedMemory<float>(maxBatchSize * NUM_INPUT_PLANES, true);
       InputMoveIndices = new CUDAPinnedMemory<short>(maxBatchSize * MAX_MOVES); // note that not hostToDeviceOnly 
       InputNumMovesUsed = new short[maxBatchSize];
+
+      // Memory from CUDA is not necessarily cleared. The kernels also read entries which are not (yet) set,
+      // which must be valid (move indices past the number of legal moves, or anything if evaluating only for timing purposes).
+      InputBoardMasks.AsSpan().Clear();
+      InputBoardValues.AsSpan().Clear();
+      InputMoveIndices.AsSpan().Clear();
 
       OutputPolicyHeadMasked = new CUDAPinnedMemory<float>(maxBatchSize * MAX_MOVES);
     }

@@ -785,7 +785,11 @@ __device__ __forceinline__ float shared_sum_for_layer_norm(float x) {
   __syncthreads();
 
   // s now contains the sum across C dimension
-  return sum[threadIdx.z][0];
+  s = sum[threadIdx.z][0];
+
+  // Ceres modification: all threads must have read the sum before the next call of this function overwrites it.
+  __syncthreads();
+  return s;
 }
 
 // Each thread processes 4 elements

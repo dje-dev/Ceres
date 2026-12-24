@@ -93,12 +93,8 @@ namespace Ceres.Chess.NNBackends.CUDA
 
     public static CudaDeviceVariable<FP16> CudaHalf(float[] floats)
     {
-      FP16[] buffer = new FP16[floats.Length];
-      for (int i = 0; i < floats.Length; i++)
-      {
-        buffer[i] = (FP16)floats[i];
-      }
-      return (CudaDeviceVariable<FP16>)buffer;
+      // Note that conversion of single values by a cast (FP16)float would truncate instead of round.
+      return (CudaDeviceVariable<FP16>)FP16.ToFP16(floats);
     }
 
     void CPUTranspose(float[] op, float[] ip, int rows, int cols)
@@ -141,10 +137,13 @@ namespace Ceres.Chess.NNBackends.CUDA
 
     public override void Dispose()
     {
-      Weights1?.Dispose();
-      Weights2?.Dispose();
-      Biases1?.Dispose();
-      Biases2?.Dispose();
+      if (OwnsWeights)
+      {
+        Weights1?.Dispose();
+        Weights2?.Dispose();
+        Biases1?.Dispose();
+        Biases2?.Dispose();
+      }
     }
 
     #endregion

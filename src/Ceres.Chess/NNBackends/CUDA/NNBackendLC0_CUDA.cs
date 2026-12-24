@@ -53,6 +53,8 @@ namespace Ceres.Chess.NNBackends.CUDA
   //   (7) allow extraction of activations of intermediate layers for research or transparency purposes
   //   (8) capture CUDA kernel timing of all layers and dump if requested for diagnostics
   //   (9) share layers/weights across different evaluator instances for reduced memory
+  //   (10) for networks with residual tower, on devices with compute capability 8.0 or higher:
+  //        alternate implementation with fused kernels directly using the tensor cores (see FusedConvNetwork)
 
 
   /// <summary>
@@ -285,17 +287,21 @@ namespace Ceres.Chess.NNBackends.CUDA
         {
           Console.WriteLine("Error when initializing CUDA. Did you install NVIDIA's CUDA? https://developer.nvidia.com/cuda-zone");
           Console.WriteLine(e);
-          Console.WriteLine(e.StackTrace);
+          throw;
         }
         finally
         {
-          ExecContext.Device.GraphCaptureRWLock.ExitWriteLock();
+          if (CUDADevice.GetContext(GPUID).GraphCaptureRWLock.IsWriteLockHeld)
+          {
+            CUDADevice.GetContext(GPUID).GraphCaptureRWLock.ExitWriteLock();
+          }
         }
       }
       if (UseGraphs)
       {
         BuildGraphSet(graphBatchSizeDivisor);
       }
+      CompareImplementations();
     }
 
 
@@ -367,7 +373,6 @@ namespace Ceres.Chess.NNBackends.CUDA
       weights = new LC0LegacyWeights(net.Weights);
       LargestLayerWeightsScale = weights.LargestScaleSeen;
 
-      ExecContext.ReferenceLayers = ReferenceBackend?.Layers;
       Layers = new NNBackendCUDALayers(ExecContext, DeviceComputeCapabilityMajor,
                                        net, weights, SaveActivations, ReferenceBackend?.Layers);
 
@@ -376,10 +381,17 @@ namespace Ceres.Chess.NNBackends.CUDA
       PrepareForNetwork(net, weights);
 
       inputOutput = new NNBackendInputOutput(MaxBatchSize, HasWDL, HasMLH);
+      AllocateOutputs();
 
-      AllocateGPUMemory(net, weights);
+      if (!SaveActivations && !DumpTiming && FusedConvNetwork.IsSupported(weights, Layers, DeviceComputeCapabilityMajor))
+      {
+        TryCreateFusedNetwork(weights);
+      }
 
-      Layers.BuildNetworkAndLoadWeights(ExecContext, weights, NNBackendInputOutput.NUM_INPUT_PLANES);
+      if (fusedNetwork == null || ComparisonNeeded())
+      {
+        LoadOriginal(net, weights);
+      }
 
       if (!SaveActivations)
       {
@@ -407,7 +419,7 @@ namespace Ceres.Chess.NNBackends.CUDA
     }
 
 
-    static int MaxAttentionHeadSize(Net net, LC0LegacyWeights weights, int n)
+    internal static int MaxAttentionHeadSize(LC0LegacyWeights weights, int n)
     {
       int embedding_op_size = weights.ip_pol_b == null ? 0 : weights.ip_pol_b.Length;
       int policy_d_model = weights.ip2_pol_b == null ? 0 : weights.ip2_pol_b.Length;
@@ -511,11 +523,11 @@ namespace Ceres.Chess.NNBackends.CUDA
 
       // Attention policy head may need more memory
       // (We also split the allocations into two parts, so need 2x)
-      int attentionSize = MaxAttentionHeadSize(net, weights, MaxBatchSize);
+      int attentionSize = MaxAttentionHeadSize(weights, MaxBatchSize);
       scratchSizeBytes = System.Math.Max(scratchSizeBytes, 2 * attentionSize);
 
       // Attention policy head or body may need more memory
-      int attentionPolicySize = MaxAttentionHeadSize(net, weights, MaxBatchSize) * Marshal.SizeOf<FP16>();
+      int attentionPolicySize = MaxAttentionHeadSize(weights, MaxBatchSize) * Marshal.SizeOf<FP16>();
       int attentionBodySize = MaxAttentionBodySize(net, weights, MaxBatchSize) * Marshal.SizeOf<FP16>();
       scratchSizeBytes = Math.Max(scratchSizeBytes, Math.Max(attentionPolicySize, attentionBodySize));
 
@@ -541,8 +553,15 @@ namespace Ceres.Chess.NNBackends.CUDA
       }
 
       networkInputs = new NNInputCudaVariables(scratchSizeElements, maxSizeElements);
-      networkOutputs = new NNOutputCudaVariables(MaxBatchSize, HasWDL, HasMLH);
+    }
 
+
+    /// <summary>
+    /// Allocates output variables on device and host.
+    /// </summary>
+    private void AllocateOutputs()
+    {
+      networkOutputs = new NNOutputCudaVariables(MaxBatchSize, HasWDL, HasMLH);
 
       if (mlhOutputBuffer == null)
       {
@@ -594,7 +613,7 @@ namespace Ceres.Chess.NNBackends.CUDA
       //       In practice this does not yield improved performance, probably due to device is already saturated.
       lock (ExecContext.Device.ExecLockObj)
       {
-        bool needWriterLock = UseGraphs && graphSet.GraphForBatchSizeNeedsConstruction(batchSize);
+        bool needWriterLock = UseGraphs && GraphsNeedConstruction(batchSize);
 
         if (needWriterLock)
         {
@@ -642,6 +661,17 @@ namespace Ceres.Chess.NNBackends.CUDA
         InputsCopyToDeviceFinished.Set();
       }
 
+      if (UseFused(batchSize))
+      {
+        RunFusedNetwork(batchSize);
+        WaitOkToFillResults();
+        inputOutput.OutputPolicyHeadMasked.CopyToHostAsync(outputMaskedPoliciesGPU, 96 * batchSize, ExecContext.Stream);
+        RetrieveValueResultsFromGPU(batchSize);
+        ExecContext.Stream.Synchronize();
+        fusedNetwork.DumpMarks(ExecContext.Stream);
+        return;
+      }
+
       int batchSizeForNetwork;
       if (batchSize < MIN_BATCH_SIZE && MIN_BATCH_SIZE < MaxBatchSize)
       {
@@ -654,13 +684,7 @@ namespace Ceres.Chess.NNBackends.CUDA
 
       RunNetwork(batchSizeForNetwork);
 
-      // Possibly wait for signal that ok to fill buffers.
-      if (AsyncMode)
-      {
-        eventOkToFillResults?.Wait();
-        eventOkToFillResults?.Reset();
-      }
-
+      WaitOkToFillResults();
       RetrieveResultsFromGPU(batchSize);
 
       // Retrieve results
@@ -674,10 +698,29 @@ namespace Ceres.Chess.NNBackends.CUDA
     }
 
 
+    /// <summary>
+    /// Possibly wait for signal that ok to fill buffers.
+    /// </summary>
+    private void WaitOkToFillResults()
+    {
+      if (AsyncMode)
+      {
+        eventOkToFillResults?.Wait();
+        eventOkToFillResults?.Reset();
+      }
+    }
+
+
     private void RetrieveResultsFromGPU(int batchSize)
     {
       // TODO: the use of async copies with pinned memory probably not worthwhile
       ExtractMaskedPolicies(ExecContext.Stream, networkOutputs.PolicyOut, batchSize);
+      RetrieveValueResultsFromGPU(batchSize);
+    }
+
+
+    private void RetrieveValueResultsFromGPU(int batchSize)
+    {
       wdlOutputBuffer.CopyToHostAsync(networkOutputs.ValueOut, batchSize * (HasWDL ? 3 : 1), ExecContext.Stream);
       if (SaveActivations)
       {
@@ -732,12 +775,6 @@ namespace Ceres.Chess.NNBackends.CUDA
 
       NNBackendInputOutput io = inputOutput; // shorter alias
 
-      int threads = batchSize * 8 * 8 * 112;  // each thread writes a single element
-      const int blockSize = 256;
-      int blocks = CUDAUtils.DivUp(threads, blockSize);
-      Layers.expandPlanesKernel.GridDimensions = blocks;
-      Layers.expandPlanesKernel.BlockDimensions = blockSize;
-
       // TODO: Use cudaHostAllocWriteCombined for 40% faster transfer? ****
 
       // Copy move indices.
@@ -747,6 +784,19 @@ namespace Ceres.Chess.NNBackends.CUDA
       // TODO: someday use more encoded masks, encode only squares with pieces for about 2x improvement
       io.InputBoardMasks.CopyToDeviceAsync(io.input_masks_gpu_, 112 * batchSize, ExecContext.Stream);
       io.InputBoardValues.CopyToDeviceAsync(io.input_val_gpu_, 112 * batchSize, ExecContext.Stream);
+
+      if (UseFused(batchSize))
+      {
+        // Expansion is part of the evaluation of each chunk.
+        fusedNetwork.StartBatch(ExecContext.Stream, batchSize);
+        return;
+      }
+
+      int threads = batchSize * 8 * 8 * 112;  // each thread writes a single element
+      const int blockSize = 256;
+      int blocks = CUDAUtils.DivUp(threads, blockSize);
+      Layers.expandPlanesKernel.GridDimensions = blocks;
+      Layers.expandPlanesKernel.BlockDimensions = blockSize;
       Layers.expandPlanesKernel.RunAsync(ExecContext.Stream.Stream, networkInputs.Tensors[0].DevicePointer,
                                          io.input_masks_gpu_.DevicePointer,
                                          io.input_val_gpu_.DevicePointer,
@@ -760,7 +810,7 @@ namespace Ceres.Chess.NNBackends.CUDA
     /// <param name="batchSize"></param>
     public void SetCommonBatchSize(int? batchSize)
     {
-      if (batchSize.HasValue && UseGraphs)
+      if (batchSize.HasValue && UseGraphs && !UseFused(batchSize.Value))
       {
         graphSet.EnsureGraphOfSizeCreated(ExecContext, batchSize.Value);
       }
@@ -813,6 +863,16 @@ namespace Ceres.Chess.NNBackends.CUDA
 
     private void BuildGraphSet(int batchSizeDivisor = 1)
     {
+      if (fusedNetwork != null)
+      {
+        fusedGraphSet = new NNBackendCUDAGraphSet(fusedNetwork.RunChunk, fusedNetwork.ChunkSizes);
+      }
+
+      if (!originalLoaded)
+      {
+        return;
+      }
+
       int[] breaks;
 
       // Values are tuned to find a balance between
@@ -838,6 +898,13 @@ namespace Ceres.Chess.NNBackends.CUDA
                        12, 4, 48,
                        12, 384, MIN_BATCH_SIZE);
           break;
+      }
+
+      // A graph always processes as many positions as it was created for, therefore this must
+      // not exceed the maximum batch size (for which memory was allocated).
+      if (breaks[^1] > MaxBatchSize)
+      {
+        breaks = [.. Array.FindAll(breaks, size => size < MaxBatchSize), MaxBatchSize];
       }
 
       void GraphBuilder(CudaStream stream, int batchSize)
@@ -900,11 +967,16 @@ namespace Ceres.Chess.NNBackends.CUDA
           networkOutputs?.Dispose();
 
           graphSet?.Dispose();
+          fusedGraphSet?.Dispose();
+          fusedNetwork?.Dispose();
 
           moveMasksGPU?.Dispose();
           outputMaskedPoliciesGPU?.Dispose();
 
-          Layers.Dispose();
+          if (originalLoaded)
+          {
+            Layers.Dispose();
+          }
 
           ExecContext.Dispose();
         }

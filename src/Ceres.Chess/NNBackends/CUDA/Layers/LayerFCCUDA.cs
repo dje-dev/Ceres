@@ -153,8 +153,11 @@ namespace Ceres.Chess.NNBackends.CUDA
 
     public override void Dispose()
     {
-      biases?.Dispose();
-      weights?.Dispose();
+      if (OwnsWeights)
+      {
+        biases?.Dispose();
+        weights?.Dispose();
+      }
     }
 
   }

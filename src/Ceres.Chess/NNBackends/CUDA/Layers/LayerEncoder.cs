@@ -65,7 +65,7 @@ namespace Ceres.Chess.NNBackends.CUDA
 
     public override void Dispose()
     {
-
+      encoderWeights?.Dispose();
     }
 
     protected override void DoEval(CudaStream stream, int N, 

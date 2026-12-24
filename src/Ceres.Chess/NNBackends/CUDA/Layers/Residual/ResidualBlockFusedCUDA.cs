@@ -387,7 +387,7 @@ namespace Ceres.Chess.NNBackends.CUDA
       if (!useSE)
       {
         CudaKernel kernelIO = GetOIKernel(useBias, useSkip);
-        kernelIO.GridDimensions = new ManagedCuda.VectorTypes.dim3((int)MathUtils.RoundedUp(C, kOpInpTransformBlockSize), N, 1);
+        kernelIO.GridDimensions = new ManagedCuda.VectorTypes.dim3(CUDAUtils.DivUp(C, kOpInpTransformBlockSize), N, 1);
         kernelIO.BlockDimensions = kOpInpTransformBlockSize;
         LaunchKernel(stream, kernelIO, N, C,
                      output.DevicePointer, input.DevicePointer,
@@ -564,10 +564,15 @@ namespace Ceres.Chess.NNBackends.CUDA
       launcherOutputInputTransform?.Dispose();
       inputOutputNoSELauncher?.Dispose();
       launcherOutputSEInputKernel?.Dispose();
-      biases0?.Dispose();
-      biases1?.Dispose();
-      transformedWeights0?.Dispose();
-      transformedWeights1?.Dispose();
+      if (OwnsWeights)
+      {
+        biases0?.Dispose();
+        biases1?.Dispose();
+        transformedWeights0?.Dispose();
+        transformedWeights1?.Dispose();
+      }
+
+      base.Dispose();
     }
 
   }

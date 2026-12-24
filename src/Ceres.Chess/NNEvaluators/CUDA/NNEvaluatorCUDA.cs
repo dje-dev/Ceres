@@ -165,7 +165,7 @@ namespace Ceres.Chess.NNEvaluators.CUDA
       policies = new CompressedPolicyVector[maxBatchSize];
       w = new FP16[maxBatchSize];
       l = isWDL ? new FP16[maxBatchSize] : null;
-      m = isWDL ? new FP16[maxBatchSize] : null;
+      m = hasM ? new FP16[maxBatchSize] : null;
 
       Evaluator = new NNBackendLC0_CUDA(gpuID, net, saveActivations, maxBatchSize,
                                         dumpTimings, enableCUDAGraphs, graphBatchSizeDivisor,
@@ -314,11 +314,14 @@ namespace Ceres.Chess.NNEvaluators.CUDA
     {
       Evaluator.ExtractActivations(positions.NumPos);
 
-      ParallelUtils.ForRange(0, positions.NumPos, NUM_POSITIONS_PER_THREAD_OUTPUT,
-        (rangeStart, rangeEnd) =>
-        {
-          PrepareOutputPositions(positions, numMoves, moveIndices, rangeStart, rangeEnd);
-        });
+      if (ParallelUtils.CalcMaxParallelism(positions.NumPos, NUM_POSITIONS_PER_THREAD_OUTPUT) == 1)
+      {
+        PrepareOutputPositions(positions, numMoves, moveIndices, 0, positions.NumPos);
+      }
+      else
+      {
+        PrepareOutputPositionsParallel(positions, numMoves, moveIndices);
+      }
 
       NNEvaluatorResultActivations[] activations = null;
       if (retrieveSupplementalResults)
@@ -339,6 +342,12 @@ namespace Ceres.Chess.NNEvaluators.CUDA
                                          positions.NumPos, policies, null, w, l, default, default, m, default,
                                          default, default, activations, new TimingStats(), default, default, copyResults);
     }
+
+
+    // Separate method so that the closure is not allocated in the usual (serial) case.
+    void PrepareOutputPositionsParallel(IEncodedPositionBatchFlat positions, short[] numMoves, short[] moveIndices)
+      => ParallelUtils.ForRange(0, positions.NumPos, NUM_POSITIONS_PER_THREAD_OUTPUT,
+                                (rangeStart, rangeEnd) => PrepareOutputPositions(positions, numMoves, moveIndices, rangeStart, rangeEnd));
 
 
     #region Optional Async support
@@ -373,8 +382,11 @@ namespace Ceres.Chess.NNEvaluators.CUDA
     #endregion
 
 
-    const int NUM_POSITIONS_PER_THREAD_INPUT = 48;
-    const int NUM_POSITIONS_PER_THREAD_OUTPUT = 32;
+    // Use multiple threads only for very large batches. Between batches the threads of the pool go to sleep
+    // while the device is busy, and waking them typically takes on the order of 200 microseconds,
+    // compared to well below 1 microsecond per position for the actual work (on a single thread).
+    const int NUM_POSITIONS_PER_THREAD_INPUT = 2048;
+    const int NUM_POSITIONS_PER_THREAD_OUTPUT = 768;
 
     static bool haveWarnedMoveOverflow = false;
 
@@ -383,7 +395,7 @@ namespace Ceres.Chess.NNEvaluators.CUDA
     {
       if (batch.NumPos > MaxBatchSize)
       {
-        new ArgumentOutOfRangeException($"batch.NumPos is too large, max {MaxBatchSize} versus actual {batch.NumPos}");
+        throw new ArgumentOutOfRangeException(nameof(batch), $"batch.NumPos is too large, max {MaxBatchSize} versus actual {batch.NumPos}");
       }
 
       numPreparedPositions = batch.NumPos;
@@ -393,74 +405,91 @@ namespace Ceres.Chess.NNEvaluators.CUDA
       Span<ulong> masksDest = Evaluator.inputOutput.InputBoardMasks.AsSpan().Slice(0, batch.NumPos * numPlanes);
       masksSource.CopyTo(masksDest);
 
-      ParallelUtils.ForRange(0, batch.NumPos, NUM_POSITIONS_PER_THREAD_INPUT,
-        (rangeStart, rangeEnd) =>
-        {
-          Span<MGMoveList> movesSpan = batch.Moves.Span;
-          Span<byte> valuesSource = batch.PosPlaneValues.Span;
-          Span<float> valuesDest = Evaluator.inputOutput.InputBoardValues.AsSpan();
-
-          // Widen the plane values (byte) into the float input buffer for this whole range at once.
-          int valuesStart = rangeStart * NNBackendInputOutput.NUM_INPUT_PLANES;
-          int valuesCount = (rangeEnd - rangeStart) * NNBackendInputOutput.NUM_INPUT_PLANES;
-          TensorPrimitives.ConvertChecked<byte, float>(valuesSource.Slice(valuesStart, valuesCount),
-                                                       valuesDest.Slice(valuesStart, valuesCount));
-
-          for (int i = rangeStart; i < rangeEnd; i++)
-          {
-            // Determine legal move list
-            MGMoveList movesLegal = movesSpan[i];
-#if NOT
-            MGMoveList movesLegal;
-            if (movesSpan.Length <= i)
-            {
-              movesLegal = new MGMoveList();
-              MGMoveGen.GenerateMoves(in batch.Positions[i], movesLegal);
-            }
-            else
-            {
-              movesLegal = movesSpan[i];
-            }
-#endif
-
-            // Note that rarely there might be more legal moves than we can fit in our buffer;
-            // in this case we just silently ignore some
-            // TODO: consider if this could cause missing good moves, if we could prioritize somehow
-            if (movesLegal.NumMovesUsed > NNBackendInputOutput.MAX_MOVES && !haveWarnedMoveOverflow)
-            {
-              Console.WriteLine($"Warning: moves overflow, {movesLegal.NumMovesUsed} legal moves in position exceeds Ceres max of {NNBackendInputOutput.MAX_MOVES}, truncating.");
-              haveWarnedMoveOverflow = true;
-            }
-
-            int numMoves = Math.Min(NNBackendInputOutput.MAX_MOVES, movesLegal.NumMovesUsed);
-
-            Span<short> moveIndicesSpan = Evaluator.inputOutput.InputMoveIndices.AsSpan();
-
-            Evaluator.inputOutput.InputNumMovesUsed[i] = (short)numMoves;
-            int baseOffsetMoves = NNBackendInputOutput.MAX_MOVES * i;
-
-            // Handle the white/black conditions separately for performance reasons.
-            bool isBlack = movesLegal.MovesArray[0].BlackToMove;
-            if (isBlack)
-            {
-              for (int m = 0; m < numMoves; m++)
-              {
-                EncodedMove moveVal = ConverterMGMoveEncodedMove.MGChessMoveToEncodedMoveBlack(movesLegal.MovesArray[m]);
-                moveIndicesSpan[baseOffsetMoves + m] = (short)moveVal.IndexNeuralNet;
-              }
-            }
-            else
-            {
-              for (int m = 0; m < numMoves; m++)
-              {
-                EncodedMove moveVal = ConverterMGMoveEncodedMove.MGChessMoveToEncodedMoveWhite(movesLegal.MovesArray[m]);
-                moveIndicesSpan[baseOffsetMoves + m] = (short)moveVal.IndexNeuralNet;
-              }
-            }
-          }
-        });
+      if (ParallelUtils.CalcMaxParallelism(batch.NumPos, NUM_POSITIONS_PER_THREAD_INPUT) == 1)
+      {
+        PrepareInputPositionsRange(batch, 0, batch.NumPos);
+      }
+      else
+      {
+        PrepareInputPositionsParallel(batch);
+      }
     }
 
+
+    // Separate method so that the closure is not allocated in the usual (serial) case.
+    void PrepareInputPositionsParallel(IEncodedPositionBatchFlat batch)
+      => ParallelUtils.ForRange(0, batch.NumPos, NUM_POSITIONS_PER_THREAD_INPUT,
+                                (rangeStart, rangeEnd) => PrepareInputPositionsRange(batch, rangeStart, rangeEnd));
+
+
+    /// <summary>
+    /// Prepares inputs (except for the plane masks) for a range of positions.
+    /// </summary>
+    void PrepareInputPositionsRange(IEncodedPositionBatchFlat batch, int rangeStart, int rangeEnd)
+    {
+      Span<MGMoveList> movesSpan = batch.Moves.Span;
+      Span<byte> valuesSource = batch.PosPlaneValues.Span;
+      Span<float> valuesDest = Evaluator.inputOutput.InputBoardValues.AsSpan();
+
+      // Widen the plane values (byte) into the float input buffer for this whole range at once.
+      int valuesStart = rangeStart * NNBackendInputOutput.NUM_INPUT_PLANES;
+      int valuesCount = (rangeEnd - rangeStart) * NNBackendInputOutput.NUM_INPUT_PLANES;
+      TensorPrimitives.ConvertChecked<byte, float>(valuesSource.Slice(valuesStart, valuesCount),
+                                                   valuesDest.Slice(valuesStart, valuesCount));
+
+      for (int i = rangeStart; i < rangeEnd; i++)
+      {
+        // Determine legal move list
+        MGMoveList movesLegal = movesSpan[i];
+#if NOT
+        MGMoveList movesLegal;
+        if (movesSpan.Length <= i)
+        {
+          movesLegal = new MGMoveList();
+          MGMoveGen.GenerateMoves(in batch.Positions[i], movesLegal);
+        }
+        else
+        {
+          movesLegal = movesSpan[i];
+        }
+#endif
+
+        // Note that rarely there might be more legal moves than we can fit in our buffer;
+        // in this case we just silently ignore some
+        // TODO: consider if this could cause missing good moves, if we could prioritize somehow
+        if (movesLegal.NumMovesUsed > NNBackendInputOutput.MAX_MOVES && !haveWarnedMoveOverflow)
+        {
+          Console.WriteLine($"Warning: moves overflow, {movesLegal.NumMovesUsed} legal moves in position exceeds Ceres max of {NNBackendInputOutput.MAX_MOVES}, truncating.");
+          haveWarnedMoveOverflow = true;
+        }
+
+        int numMoves = Math.Min(NNBackendInputOutput.MAX_MOVES, movesLegal.NumMovesUsed);
+
+        Span<short> moveIndicesSpan = Evaluator.inputOutput.InputMoveIndices.AsSpan();
+
+        Evaluator.inputOutput.InputNumMovesUsed[i] = (short)numMoves;
+        int baseOffsetMoves = NNBackendInputOutput.MAX_MOVES * i;
+
+        // Handle the white/black conditions separately for performance reasons.
+        bool isBlack = movesLegal.MovesArray[0].BlackToMove;
+        if (isBlack)
+        {
+          for (int m = 0; m < numMoves; m++)
+          {
+            EncodedMove moveVal = ConverterMGMoveEncodedMove.MGChessMoveToEncodedMoveBlack(movesLegal.MovesArray[m]);
+            moveIndicesSpan[baseOffsetMoves + m] = (short)moveVal.IndexNeuralNet;
+          }
+        }
+        else
+        {
+          for (int m = 0; m < numMoves; m++)
+          {
+            EncodedMove moveVal = ConverterMGMoveEncodedMove.MGChessMoveToEncodedMoveWhite(movesLegal.MovesArray[m]);
+            moveIndicesSpan[baseOffsetMoves + m] = (short)moveVal.IndexNeuralNet;
+          }
+        }
+      }
+    }
 
 
     [SkipLocalsInit]
@@ -477,6 +506,10 @@ namespace Ceres.Chess.NNEvaluators.CUDA
 
       Span<FP16> mlhSpan = Evaluator.mlhOutputBuffer.AsSpan();
       Span<FP16> wdlOutputBuffer = Evaluator.wdlOutputBuffer.AsSpan();
+
+      // Allocated outside the loop, because memory from stackalloc is released only at end of the method.
+      Span<PolicyVectorCompressedInitializerFromProbs.ProbEntry> probsBuffer
+          = stackalloc PolicyVectorCompressedInitializerFromProbs.ProbEntry[NNBackendInputOutput.MAX_MOVES];
 
       for (int i = startPos; i < endPos; i++)
       {
@@ -526,8 +559,7 @@ namespace Ceres.Chess.NNEvaluators.CUDA
           int moveBaseOffset = NNBackendInputOutput.MAX_MOVES * i;
 
           // We need to sort here to make sure the highest P are in the first NUM_MOVE_SLOTS
-          Span<PolicyVectorCompressedInitializerFromProbs.ProbEntry> probs
-              = stackalloc PolicyVectorCompressedInitializerFromProbs.ProbEntry[numMoves];
+          Span<PolicyVectorCompressedInitializerFromProbs.ProbEntry> probs = probsBuffer.Slice(0, numMoves);
           unsafe
           {
             for (int j = 0; j < numMoves; j++)

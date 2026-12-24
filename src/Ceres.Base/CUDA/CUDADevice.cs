@@ -15,6 +15,7 @@
 using Ceres.Base.DataTypes;
 using Ceres.Base.OperatingSystem;
 using ManagedCuda;
+using ManagedCuda.BasicTypes;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -171,20 +172,27 @@ namespace Ceres.Base.CUDA
 
     const string BASE_RESOURCE_NAME = @"Ceres.Chess.NNBackends.CUDA.Kernels.PTX.";
 
-    static Dictionary<string, Stream> resourceStreams = new Dictionary<string, Stream>();
+    /// <summary>
+    /// Modules already loaded on this device (each PTX resource is loaded only once and shared by all its kernels).
+    /// </summary>
+    readonly Dictionary<string, CUmodule> cachedModules = new();
 
     public CudaKernel DoLoadKernel(Assembly assembly, CudaContext context, string resource, string kernelName)
     {
-      string resourceName = BASE_RESOURCE_NAME + resource;
-      Stream stream;
       string key = assembly.FullName + resource;
-      if (!resourceStreams.TryGetValue(key, out stream))
+      CUmodule module;
+      lock (cachedModules)
       {
-        stream = resourceStreams[key] = assembly.GetManifestResourceStream(resourceName);
-        if (stream == null) throw new Exception($"Kernel {resourceName} not found in embedded resource.");
+        if (!cachedModules.TryGetValue(key, out module))
+        {
+          string resourceName = BASE_RESOURCE_NAME + resource;
+          using Stream stream = assembly.GetManifestResourceStream(resourceName)
+                             ?? throw new Exception($"Kernel {resourceName} not found in embedded resource.");
+          module = cachedModules[key] = context.LoadModulePTX(stream);
+        }
       }
 
-      return context.LoadKernelPTX(stream, kernelName);
+      return new CudaKernel(kernelName, module);
     }
 
     #endregion

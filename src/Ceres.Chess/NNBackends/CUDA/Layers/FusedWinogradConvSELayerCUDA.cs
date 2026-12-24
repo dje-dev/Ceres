@@ -195,8 +195,11 @@ template <typename T, bool use_se, ActivationFunction activation, bool use_bias,
 
     public override void Dispose()
     {
-      biases?.Dispose();
-      transformedWeights?.Dispose();
+      if (OwnsWeights)
+      {
+        biases?.Dispose();
+        transformedWeights?.Dispose();
+      }
     }
 
   }

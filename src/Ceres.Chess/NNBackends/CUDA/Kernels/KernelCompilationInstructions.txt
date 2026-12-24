@@ -47,3 +47,53 @@ rem TODO: someday maybe run for all possible kernels
 rem nvcc -h
 rem foreach x : ['sm_80', 'sm_75', 'sm_86', 'sm_70', 'sm_60' , 'sm_72', 'sm_62', 'sm_53']
 rem         nvcc_extra_args += '-code=' + x
+
+
+================================================================================================
+fused_conv_kernels (kernels written for Ceres, used for networks with residual towers)
+================================================================================================
+
+These kernels do not depend on LC0 source code or cuBLAS. They require compute capability 8.0 or higher
+(tensor core instruction mma.sync.m16n8k16). Older devices use the original kernels above.
+See comments in fused_conv_kernels.cu for the design and data layouts, and FusedConvNetwork.cs for their use.
+
+Users do not need a CUDA compiler: the PTX file is an embedded resource, compiled by the driver.
+To regenerate the PTX after changes of the .cu file (any recent version of nvcc, shown for Linux):
+
+  nvcc -ptx -O3 -std=c++17 -arch=sm_80 -ftz=true -diag-suppress 550 -o raw.ptx CU/fused_conv_kernels.cu
+  sed -E '/\.pragma "used_bytes_mask/d; s/^\.version .*/.version 7.0/' raw.ptx > PTX/fused_conv_kernels.ptx
+  ptxas -arch=sm_80 -o /dev/null PTX/fused_conv_kernels.ptx
+
+The second step lowers the version of the PTX language, because otherwise the file could be loaded only by drivers
+at least as recent as the compiler (for example nvcc 13.0 generates version 9.0, which requires driver 580).
+This works because the kernels use only features of version 7.0, except for a hint (pragma) which is removed.
+The third step verifies the result.
+
+After changes always check:
+  - accuracy against an independent FP32 evaluation (for example ONNX exported by lc0 leela2onnx),
+    including networks with different numbers of filters and types of heads, and batch sizes which are not multiples of 4
+  - "ptxas -v" for several architectures (sm_80, sm_89, sm_90, sm_120): register spills must not be within the main loop
+  - speed on more than one generation of GPUs. The size of the code of the main loops matters: if all variants executed by the
+    threads of a block together exceed about 32 KB (instruction cache), Hopper is 1.5 to 3 times slower.
+  - speed under continuous load. Small GPUs reduce the clock considerably after about a second (power limit),
+    then the energy needed per position is decisive and not the number of cycles.
+
+Alternatives which were tried for the convolutions and are not worthwhile (T75 / T80, December 2026):
+  - FP8 or int8 for the multiplications: twice the peak rate, but too inaccurate in combination with Winograd (simulated with ideal
+    scaling, T80: mean error of Q 0.034 with FP8 and 0.012 with int8, versus 0.0007 now), and slower without Winograd.
+  - weights in 8 bit (with a scale per 36 weights) but multiplications in FP16: about as accurate as the original LC0 kernels
+    (twice the error of now), but only 3% faster on an RTX PRO 2000 and slower on H100, because the weights have to be unpacked.
+  - more threads per block, and requesting the data for the next step early (into the L1 cache): slower.
+
+The environment variable CERES_CUDA_FUSED can be set to 0 (never use these kernels) or 1 (always use these kernels,
+without the comparison against the original ones which is otherwise made when the first evaluator is created).
+
+
+================================================================================================
+Modifications of the LC0 kernels
+================================================================================================
+
+common_kernels: the function shared_sum_for_layer_norm lacked a barrier after reading the sum. Because it is called twice,
+some threads could read the value already overwritten by the second call, which sporadically resulted in wrong
+policies for networks with encoder layers in the policy head (such as T78 or T79). The additional
+barrier is present both in the .cu file and (inserted manually, in the two layer_norm kernels) in the .ptx file.

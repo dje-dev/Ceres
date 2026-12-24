@@ -122,8 +122,11 @@ if (use_bias_)
     {
       halfOne?.Dispose();
       halfZero?.Dispose();
-      biasesCUDA?.Dispose();
-      weightsCUDA?.Dispose();
+      if (OwnsWeights)
+      {
+        biasesCUDA?.Dispose();
+        weightsCUDA?.Dispose();
+      }
     }
 
   }

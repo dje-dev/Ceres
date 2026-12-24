@@ -129,9 +129,11 @@ namespace Ceres.Chess.NNBackends.CUDA
     /// <param name="graphSize"></param>
     public void EnsureGraphOfSizeCreated(NNBackendExecContext execContext, int graphSize)
     {
-      if (!graphs.ContainsKey(graphSize))
+      // Only graphs with one of the sizes in BatchSizes are ever used.
+      int sizeToUse = SizeToUse(graphSize);
+      if (sizeToUse != -1 && !graphs.ContainsKey(sizeToUse))
       {
-        AddGraphOfSize(execContext, graphSize);
+        AddGraphOfSize(execContext, sizeToUse);
       }
     }
 
@@ -143,7 +145,15 @@ namespace Ceres.Chess.NNBackends.CUDA
 
       // Record CUDA operations to evaluate batch of this size.
       graph.BeginCaptureGraph(execContext.Stream);
-      Builder(execContext.Stream, sizeToUse);
+      try
+      {
+        Builder(execContext.Stream, sizeToUse);
+      }
+      catch
+      {
+        graph.AbortCaptureGraph(execContext.Stream);
+        throw;
+      }
       graph.EndCaptureGraph(execContext.Stream);
 
       // Save graph for future use.

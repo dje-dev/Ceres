@@ -19,6 +19,7 @@ using ManagedCuda;
 using Pblczero;
 using Ceres.Base.Math;
 using System.Diagnostics;
+using System.Threading;
 using Ceres.Base.DataTypes;
 
 #endregion
@@ -187,6 +188,10 @@ namespace Ceres.Chess.NNBackends.CUDA
       }
       else
       {
+        // Keep layers from which weights are borrowed alive (even if the backend to which these belong is disposed).
+        layersLendingWeights = execContext.ReferenceLayers;
+        layersLendingWeights?.AddReference();
+
         DoBuildNetworkAndLoadWeights(execContext, weights, kNumInputPlanes);
         execContext.Stream2.Synchronize();
       }
@@ -454,11 +459,32 @@ namespace Ceres.Chess.NNBackends.CUDA
       }
     }
 
+    /// <summary>
+    /// Other layers (if any) which own the weights used by these layers.
+    /// </summary>
+    NNBackendCUDALayers layersLendingWeights;
+
+    /// <summary>
+    /// Number of users: the owning backend, and all other layers borrowing the weights.
+    /// </summary>
+    int referenceCount = 1;
+
+    void AddReference() => Interlocked.Increment(ref referenceCount);
+
+    /// <summary>
+    /// Releases the layers (as soon as there is no other user of the weights).
+    /// </summary>
     public void Dispose()
     {
-      foreach (BaseLayerCUDA layer in Layers)
+      if (Interlocked.Decrement(ref referenceCount) == 0)
       {
-        layer.Dispose();
+        foreach (BaseLayerCUDA layer in Layers)
+        {
+          layer.Dispose();
+        }
+
+        layersLendingWeights?.Dispose();
+        layersLendingWeights = null;
       }
     }
   }

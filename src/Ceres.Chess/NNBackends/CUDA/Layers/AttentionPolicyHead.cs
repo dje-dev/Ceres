@@ -136,8 +136,10 @@ namespace Ceres.Chess.NNBackends.CUDA
     {
       CudaDeviceVariable<FP16> scratch0 = scratch;
       CudaDeviceVariable<FP16> scratch1 = input2;
-      CudaDeviceVariable<FP16> scratch2 = new CudaDeviceVariable<FP16>(output.DevicePointer + scratchSizeBytes / (2 * Marshal.SizeOf<FP16>()));
-      CudaDeviceVariable<FP16> scratch3 = new CudaDeviceVariable<FP16>(scratch1.DevicePointer + scratchSizeBytes / (2 * Marshal.SizeOf<FP16>()));
+
+      // Use second halves of the buffers (note that these are offsets in bytes, unlike in the C++ implementation).
+      CudaDeviceVariable<FP16> scratch2 = new CudaDeviceVariable<FP16>(output.DevicePointer + scratchSizeBytes / 2);
+      CudaDeviceVariable<FP16> scratch3 = new CudaDeviceVariable<FP16>(scratch1.DevicePointer + scratchSizeBytes / 2);
 
       int inputC = input_.C;
       if (!attentionBody)
@@ -313,6 +315,7 @@ namespace Ceres.Chess.NNBackends.CUDA
       ip2_pol_b_?.Dispose();
       ip3_pol_w_?.Dispose();
       ip3_pol_b_?.Dispose();
+      ip4_pol_w_?.Dispose();
 
       wqk_w?.Dispose();
       wqk_b?.Dispose();

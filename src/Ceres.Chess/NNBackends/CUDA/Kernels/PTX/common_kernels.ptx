@@ -65730,6 +65730,7 @@ $L__BB59_14:
 	bar.sync 	0;
 	cvt.rn.f32.s32 	%f35, %r38;
 	ld.shared.f32 	%f115, [%r82];
+	bar.sync 	0;
 	div.rn.f32 	%f36, %f115, %f35;
 	mov.f32 	%f178, 0f00000000;
 	@%p4 bra 	$L__BB59_16;
@@ -66059,6 +66060,7 @@ $L__BB60_14:
 	bar.sync 	0;
 	cvt.rn.f32.s32 	%f35, %r38;
 	ld.shared.f32 	%f127, [%r62];
+	bar.sync 	0;
 	div.rn.f32 	%f36, %f127, %f35;
 	mov.f32 	%f186, 0f00000000;
 	@%p4 bra 	$L__BB60_16;
