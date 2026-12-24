@@ -21,6 +21,8 @@ using System.Threading.Tasks;
 
 using ManagedCuda;
 
+using Ceres.Base.CUDA;
+
 #endregion
 
 namespace Ceres.Chess.NNBackends.CUDA;
@@ -46,14 +48,14 @@ internal sealed class FusedConvWeights
   /// (WEIGHTS_SCALE in fused_conv_kernels.cu). This prevents an overflow of the accumulators in FP16,
   /// which otherwise would be possible for unusually large activations.
   /// </summary>
-  const float CONV_WEIGHTS_SCALE = 1.0f / 8;
+  internal const float CONV_WEIGHTS_SCALE = 1.0f / 8;
 
   /// <summary>
   /// Number of lanes and 32 bit words per lane of a matrix fragment held by one warp (16 rows by 16 columns, FP16).
   /// </summary>
   const int LANES = 32;
   const int WORDS_PER_LANE = 4;
-  const int WORDS_PER_FRAGMENT = LANES * WORDS_PER_LANE;
+  internal const int WORDS_PER_FRAGMENT = LANES * WORDS_PER_LANE;
 
   const int BYTES_PER_LINE = 128;
 
@@ -196,7 +198,7 @@ internal sealed class FusedConvWeights
     && weights.ip3_pol_b.Length == weights.ip2_pol_b.Length;
 
 
-  static int RoundedUpToGroups(int count) => (count + GROUP - 1) / GROUP;
+  internal static int RoundedUpToGroups(int count) => (count + GROUP - 1) / GROUP;
 
 
   /// <summary>
@@ -204,6 +206,17 @@ internal sealed class FusedConvWeights
   /// therefore element k of the summation over a group is channel k / 2, plus 8 if k is odd.
   /// </summary>
   static int ChannelOfElement(int k) => (k >> 1) + ((k & 1) << 3);
+
+  /// <summary>
+  /// Returns the channel at a specified position if all groups are ordered as above.
+  /// </summary>
+  internal static int ChannelAtIndex(int index) => index / GROUP * GROUP + ChannelOfElement(index % GROUP);
+
+  /// <summary>
+  /// Number of output channels actually computed by a convolution. The kernels compute at least two groups of output channels
+  /// per thread block, therefore pad to an even number (relevant for the policy head, which has for example 80 outputs).
+  /// </summary>
+  internal static int NumOutPadded(int numOut) => CUDAUtils.DivUp(numOut, 2 * GROUP) * 2 * GROUP;
 
 
   #region Loading
@@ -217,7 +230,7 @@ internal sealed class FusedConvWeights
   }
 
 
-  static Half[] ToHalf(float[] data, float scale = 1)
+  internal static Half[] ToHalf(float[] data, float scale = 1)
   {
     const int BLOCK_SIZE = 1024;
     Half[] ret = new Half[data.Length];
@@ -245,7 +258,7 @@ internal sealed class FusedConvWeights
   /// <param name="columns">offset of each of the 16 columns (or negative if not present)</param>
   /// <param name="numRows">number of rows actually present</param>
   /// <param name="dest"></param>
-  static void PackFragment(ReadOnlySpan<Half> source, long sourceOffset, int rowStride, ReadOnlySpan<int> columns, int numRows, Span<uint> dest)
+  internal static void PackFragment(ReadOnlySpan<Half> source, long sourceOffset, int rowStride, ReadOnlySpan<int> columns, int numRows, Span<uint> dest)
   {
     for (int lane = 0; lane < LANES; lane++)
     {
@@ -268,7 +281,7 @@ internal sealed class FusedConvWeights
   /// <summary>
   /// Offsets of the columns of a block if these are channels (with a specified distance between channels) or simply consecutive.
   /// </summary>
-  static int[] ChannelColumns(int stride)
+  internal static int[] ChannelColumns(int stride)
   {
     int[] ret = new int[GROUP];
     for (int k = 0; k < GROUP; k++)
@@ -304,11 +317,8 @@ internal sealed class FusedConvWeights
 
   Conv LoadConv(LC0LegacyWeights.ConvBlock block, int numIn)
   {
-    // The kernels compute at least two groups of output channels per thread block,
-    // therefore pad to an even number (relevant for the policy head, which has for example 80 outputs).
     int numOutUsed = block.biases.Length;
-    int outGroups = RoundedUpToGroups(numOutUsed);
-    outGroups += outGroups % 2;
+    int outGroups = NumOutPadded(numOutUsed) / GROUP;
     int inGroups = numIn / GROUP;
     Half[] source = ToHalf(block.weights, CONV_WEIGHTS_SCALE);
 

@@ -26,10 +26,13 @@
     <EmbeddedResource Include="NNBackends\CUDA\Kernels\CU\common_kernels.cu" />
     <EmbeddedResource Include="NNBackends\CUDA\Kernels\CU\fp16_kernels.cu" />
     <EmbeddedResource Include="NNBackends\CUDA\Kernels\CU\fused_conv_kernels.cu" />
+    <EmbeddedResource Include="NNBackends\CUDA\Kernels\CU\split_conv_kernels.cu" />
+    <EmbeddedResource Include="NNBackends\CUDA\Kernels\CU\conv_helpers.h" />
     <EmbeddedResource Include="NNBackends\CUDA\Kernels\PTX\ceres_kernels.ptx" />
     <EmbeddedResource Include="NNBackends\CUDA\Kernels\PTX\common_kernels.ptx" />
     <EmbeddedResource Include="NNBackends\CUDA\Kernels\PTX\fp16_kernels.ptx" />
     <EmbeddedResource Include="NNBackends\CUDA\Kernels\PTX\fused_conv_kernels.ptx" />
+    <EmbeddedResource Include="NNBackends\CUDA\Kernels\PTX\split_conv_kernels.ptx" />
   </ItemGroup>
 
   <ItemGroup>

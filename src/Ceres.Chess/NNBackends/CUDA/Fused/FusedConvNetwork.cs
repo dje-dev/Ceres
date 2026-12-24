@@ -19,9 +19,12 @@ using System.Runtime.InteropServices;
 
 using ManagedCuda;
 using ManagedCuda.BasicTypes;
+using ManagedCuda.CudaBlas;
 
 using Ceres.Base.CUDA;
 using Ceres.Base.DataTypes;
+
+using Math = System.Math;
 
 #endregion
 
@@ -35,17 +38,23 @@ namespace Ceres.Chess.NNBackends.CUDA;
 /// A batch is processed as a sequence of chunks, sized such that all activations stay in the L2 cache.
 /// Every chunk uses the same device memory (and the same captured graph, if of same size);
 /// the position of the current chunk within the batch is kept in device memory (the "header").
+///
+/// Optionally the convolutions of the tower can also be evaluated by separate matrix multiplications (cuBLAS) and conversions ("split").
+/// This is faster on devices with very high throughput of tensor cores and a large and fast L2 cache (such as GB300 or H100),
+/// where the tensor core instructions usable by our own kernels reach only a small part of the performance.
 /// </summary>
 internal sealed class FusedConvNetwork : IDisposable
 {
   /// <summary>
   /// The environment variable CERES_CUDA_FUSED can be set to 0 to never use these kernels,
-  /// or to 1 to use them whenever supported (without comparison against the original implementation).
+  /// to 1 to always use the fused convolutions, or to 2 to always use separate multiplications and conversions.
+  /// Otherwise the faster one of the two is determined by measurement.
   /// </summary>
   static readonly string option = Environment.GetEnvironmentVariable("CERES_CUDA_FUSED");
 
   static bool Enabled => option != "0";
-  public static bool Forced => option == "1";
+  public static bool FusedForced => option == "1";
+  public static bool SplitForced => option == "2";
 
   /// <summary>
   /// Positions are always processed in groups of this size.
@@ -81,14 +90,20 @@ internal sealed class FusedConvNetwork : IDisposable
   public readonly int[] ChunkSizes;
 
   /// <summary>
-  /// Largest number of positions processed at once.
+  /// Same for the evaluation with separate multiplications and conversions (null if not available).
   /// </summary>
-  public int MaxChunkSize => ChunkSizes[^1];
+  public int[] SplitChunkSizes { get; private set; }
+
+  /// <summary>
+  /// If evaluation with separate multiplications and conversions is available.
+  /// </summary>
+  public bool HasSplit => SplitChunkSizes != null;
 
 
   readonly NNBackendExecContext execContext;
   readonly FusedConvKernels kernels;
   readonly FusedConvWeights weights;
+  SplitConvWeights splitWeights;
   readonly int activation;
   readonly int numProcessors;
   readonly int numFilters;
@@ -100,6 +115,14 @@ internal sealed class FusedConvNetwork : IDisposable
   readonly CudaDeviceVariable<uint> activationsInner;
   readonly CudaDeviceVariable<uint> activationsOuter;
   readonly CudaDeviceVariable<float> hiddenSE;
+
+  // Inputs and results of separate matrix multiplications (Winograd domain).
+  CudaDeviceVariable<FP16> winogradInputs;
+  CudaDeviceVariable<FP16> winogradOutputs;
+
+  // Squeeze and excitation in case of separate multiplications: sums of the inputs of the second convolution, partial sums of the hidden layer.
+  CudaDeviceVariable<uint> boardSums;
+  CudaDeviceVariable<float> hiddenSqueeze;
 
   // Heads.
   readonly CudaDeviceVariable<float> hiddenHeads;
@@ -167,12 +190,13 @@ internal sealed class FusedConvNetwork : IDisposable
   /// <param name="moveIndices"></param>
   /// <param name="outPolicies"></param>
   /// <param name="outputs"></param>
+  /// <param name="prepareSplit">if evaluation with separate multiplications and conversions is wanted (in addition)</param>
   /// <param name="reference">optionally another instance for the same network and device, with which weights are shared</param>
   public FusedConvNetwork(NNBackendExecContext execContext, LC0LegacyWeights legacyWeights, NNBackendCUDALayers layers,
                           CudaDeviceProperties deviceProperties, int maxBatchSize,
                           NNBackendInputOutput inputOutput, CudaDeviceVariable<short> moveIndices,
                           CudaDeviceVariable<float> outPolicies, NNOutputCudaVariables outputs,
-                          FusedConvNetwork reference)
+                          bool prepareSplit, FusedConvNetwork reference)
   {
     try
     {
@@ -191,10 +215,15 @@ internal sealed class FusedConvNetwork : IDisposable
                                   : new FusedConvWeights(legacyWeights, NNBackendInputOutput.NUM_INPUT_PLANES, layers.PolicyIsConvolutional);
 
       ChunkSizes = BuildChunkSizes(maxBatchSize);
+      int maxChunkSize = ChunkSizes[^1];
+      if (prepareSplit && numFilters % SPLIT_CHANNELS_PER_BLOCK == 0 && TryLoadSplit(legacyWeights, layers.PolicyIsConvolutional, maxBatchSize, reference))
+      {
+        maxChunkSize = Math.Max(maxChunkSize, SplitChunkSizes[^1]);
+      }
 
       // Activations. The input planes and the embedding of the policy head (which could be wider than the tower) are also kept in one of these.
       int maxChannels = Math.Max(Math.Max(numFilters, NNBackendInputOutput.NUM_INPUT_PLANES), weights.PolicyEmbedding.NumOut);
-      int positionGroups = CUDAUtils.DivUp(MaxChunkSize, HEAD_POSITIONS_PER_BLOCK) * HEAD_POSITIONS_PER_BLOCK / POSITIONS_PER_GROUP;
+      int positionGroups = CUDAUtils.DivUp(maxChunkSize, HEAD_POSITIONS_PER_BLOCK) * HEAD_POSITIONS_PER_BLOCK / POSITIONS_PER_GROUP;
       long activationWords = (long)positionGroups * (maxChannels / GROUP) * WORDS_PER_ACTIVATIONS_GROUP;
       activationsSkip = Allocate<uint>(activationWords);
       activationsInner = Allocate<uint>(activationWords);
@@ -211,7 +240,7 @@ internal sealed class FusedConvNetwork : IDisposable
       allocations.Add(headerHost);
 
       // Heads (which process up to 16 positions together).
-      int maxPositions = CUDAUtils.DivUp(MaxChunkSize, HEAD_POSITIONS_PER_BLOCK) * HEAD_POSITIONS_PER_BLOCK;
+      int maxPositions = CUDAUtils.DivUp(maxChunkSize, HEAD_POSITIONS_PER_BLOCK) * HEAD_POSITIONS_PER_BLOCK;
       numValueOutputs = legacyWeights.ip2_val_b.Length;
       hiddenHeads = Allocate<float>(maxPositions * 256);
       policyMap = Allocate<int>(NNBackendInputOutput.NUM_OUTPUT_POLICY);
@@ -244,6 +273,56 @@ internal sealed class FusedConvNetwork : IDisposable
   }
 
 
+  /// <summary>
+  /// Loads what is needed for the evaluation with separate multiplications and conversions,
+  /// returning if this was successful (typically it fails if there is not enough device memory).
+  /// </summary>
+  bool TryLoadSplit(LC0LegacyWeights legacyWeights, bool policyIsConvolutional, int maxBatchSize, FusedConvNetwork reference)
+  {
+    try
+    {
+      SplitChunkSizes = BuildSplitChunkSizes(maxBatchSize);
+      kernels.LoadSplit(execContext.Device, execContext.PTXAssembly);
+      splitWeights = reference?.splitWeights != null ? reference.splitWeights.AddReference()
+                                                     : new SplitConvWeights(legacyWeights, NNBackendInputOutput.NUM_INPUT_PLANES, policyIsConvolutional);
+      long maxPositions = SplitChunkSizes[^1];
+      winogradInputs = new CudaDeviceVariable<FP16>(maxPositions * TILES_PER_POSITION * FusedConvKernels.SPLIT_TILE_STRIDE);
+      winogradOutputs = new CudaDeviceVariable<FP16>(maxPositions * TILES_PER_POSITION * FusedConvKernels.SPLIT_TILE_STRIDE);
+      if (weights.NumSEGroups > 0)
+      {
+        boardSums = new CudaDeviceVariable<uint>(maxPositions * SplitConvWeights.NUM_BOARD_SUMS * (numFilters / 2));
+        hiddenSqueeze = new CudaDeviceVariable<float>(maxPositions * (numFilters / SPLIT_CHANNELS_PER_BLOCK) * weights.NumSEGroups * GROUP);
+      }
+      return true;
+    }
+    catch (Exception exc)
+    {
+      Console.WriteLine($"Note: separate matrix multiplications not available on GPU {execContext.Device.GPUID}, using fused convolution kernels. {exc.Message}");
+      ReleaseSplit();
+      return false;
+    }
+  }
+
+
+  /// <summary>
+  /// Releases everything needed only for the evaluation with separate multiplications and conversions.
+  /// </summary>
+  public void ReleaseSplit()
+  {
+    SplitChunkSizes = null;
+    winogradInputs?.Dispose();
+    winogradInputs = null;
+    winogradOutputs?.Dispose();
+    winogradOutputs = null;
+    boardSums?.Dispose();
+    boardSums = null;
+    hiddenSqueeze?.Dispose();
+    hiddenSqueeze = null;
+    splitWeights?.Release();
+    splitWeights = null;
+  }
+
+
   CudaDeviceVariable<T> Allocate<T>(long numElements) where T : unmanaged
   {
     CudaDeviceVariable<T> variable = new(numElements);
@@ -266,14 +345,7 @@ internal sealed class FusedConvNetwork : IDisposable
     // The cost of exceeding this is less for wide networks, because calculations increase with
     // the square of the number of filters but the size of the activations only linearly.
     double maxCacheFraction = 0.027 * Math.Sqrt(numFilters);
-    int cacheBytes = 0;
-    CUResult result = DriverAPINativeMethods.DeviceManagement.cuDeviceGetAttribute(ref cacheBytes, DEVICE_ATTRIBUTE_L2_CACHE_SIZE,
-                                                                                   execContext.Device.Context.Device);
-    if (result != CUResult.Success || cacheBytes <= 0)
-    {
-      const int TYPICAL_CACHE_BYTES_PER_PROCESSOR = 512 * 1024;
-      cacheBytes = numProcessors * TYPICAL_CACHE_BYTES_PER_PROCESSOR;
-    }
+    int cacheBytes = CacheBytes();
     long bytesPerGroup = 3L * numFilters * NUM_SQUARES * POSITIONS_PER_GROUP * Marshal.SizeOf<FP16>();
     int groupsInCache = (int)(maxCacheFraction * cacheBytes / bytesPerGroup);
 
@@ -292,14 +364,69 @@ internal sealed class FusedConvNetwork : IDisposable
         maxGroups = groups;
       }
     }
-    maxGroups = Math.Min(maxGroups, NumPositionGroups(maxBatchSize));
+    return AllSizesUpTo(Math.Min(maxGroups, NumPositionGroups(maxBatchSize)));
+  }
 
+
+  static int[] AllSizesUpTo(int maxGroups)
+  {
     int[] sizes = new int[maxGroups];
     for (int i = 0; i < maxGroups; i++)
     {
       sizes[i] = (i + 1) * POSITIONS_PER_GROUP;
     }
     return sizes;
+  }
+
+
+  /// <summary>
+  /// Determines the chunk sizes to be used with separate multiplications and conversions.
+  /// </summary>
+  int[] BuildSplitChunkSizes(int maxBatchSize)
+  {
+    // Inputs and results of the multiplications (2.25 times the size of activations) and the skip connection should fit into the L2 cache.
+    const double MAX_CACHE_FRACTION = 0.77;
+    long bytesPerPosition = (2 * SplitConvWeights.NUM_FREQUENCIES * TILES_PER_POSITION + NUM_SQUARES) * numFilters * Marshal.SizeOf<FP16>();
+    int limit = (int)(MAX_CACHE_FRACTION * CacheBytes() / bytesPerPosition);
+    if (limit > POSITIONS_PER_MULTIPLICATION_TILE)
+    {
+      limit = limit / POSITIONS_PER_MULTIPLICATION_TILE * POSITIONS_PER_MULTIPLICATION_TILE;
+    }
+    return AllSizesUpTo(Math.Min(Math.Max(1, limit / POSITIONS_PER_GROUP), NumPositionGroups(maxBatchSize)));
+  }
+
+  /// <summary>
+  /// The matrix multiplications of cuBLAS are most efficient for multiples of this number of positions (256 rows).
+  /// </summary>
+  const int POSITIONS_PER_MULTIPLICATION_TILE = 64;
+
+  /// <summary>
+  /// The conversions between separate multiplications process this number of channels per thread block.
+  /// The number of filters has to be a multiple.
+  /// </summary>
+  const int SPLIT_CHANNELS_PER_BLOCK = 64;
+
+  const int TILES_PER_POSITION = 4;
+
+
+  /// <summary>
+  /// Returns size of the L2 cache.
+  /// </summary>
+  int CacheBytes()
+  {
+    const int TYPICAL_CACHE_BYTES_PER_PROCESSOR = 512 * 1024;
+    int cacheBytes = DeviceAttribute(DEVICE_ATTRIBUTE_L2_CACHE_SIZE);
+    return cacheBytes > 0 ? cacheBytes : numProcessors * TYPICAL_CACHE_BYTES_PER_PROCESSOR;
+  }
+
+  /// <summary>
+  /// Returns an attribute of the device (or 0 if not available).
+  /// </summary>
+  int DeviceAttribute(CUDeviceAttribute attribute)
+  {
+    int value = 0;
+    CUResult result = DriverAPINativeMethods.DeviceManagement.cuDeviceGetAttribute(ref value, attribute, execContext.Device.Context.Device);
+    return result == CUResult.Success ? value : 0;
   }
 
   /// <summary>
@@ -311,7 +438,20 @@ internal sealed class FusedConvNetwork : IDisposable
   /// <summary>
   /// Returns size of the next chunk if a given number of positions remain to be evaluated.
   /// </summary>
-  public int NextChunkSize(int numRemaining) => numRemaining >= MaxChunkSize ? MaxChunkSize : NumPositionGroups(numRemaining) * POSITIONS_PER_GROUP;
+  public int NextChunkSize(int numRemaining, bool split)
+  {
+    int maxChunkSize = split ? SplitChunkSizes[^1] : ChunkSizes[^1];
+    if (split && numRemaining > maxChunkSize)
+    {
+      // Small chunks are inefficient, therefore use chunks of about equal size (but if these are large prefer complete tiles).
+      numRemaining = CUDAUtils.DivUp(numRemaining, CUDAUtils.DivUp(numRemaining, maxChunkSize));
+      if (numRemaining > 2 * POSITIONS_PER_MULTIPLICATION_TILE)
+      {
+        numRemaining = CUDAUtils.DivUp(numRemaining, POSITIONS_PER_MULTIPLICATION_TILE) * POSITIONS_PER_MULTIPLICATION_TILE;
+      }
+    }
+    return Math.Min(maxChunkSize, NumPositionGroups(numRemaining) * POSITIONS_PER_GROUP);
+  }
 
 
   /// <summary>
@@ -382,38 +522,52 @@ internal sealed class FusedConvNetwork : IDisposable
   /// <summary>
   /// Launches (or records) all operations to evaluate the next chunk of the batch.
   /// </summary>
-  public void RunChunk(CudaStream stream, int numPositions)
+  public void RunChunk(CudaStream stream, int numPositions) => RunChunk(stream, numPositions, false);
+
+  /// <summary>
+  /// Same, but using separate multiplications and conversions for the convolutions.
+  /// </summary>
+  public void RunChunkSplit(CudaStream stream, int numPositions) => RunChunk(stream, numPositions, true);
+
+
+  void RunChunk(CudaStream stream, int numPositions, bool split)
   {
     int positionGroups = NumPositionGroups(numPositions);
-    int channelGroups = numFilters / GROUP;
     Mark(stream, "start");
 
     // Input.
     kernels.Launch(stream, kernels.ExpandPlanes, positionGroups, 1, 7 * 32,
                    Ptr(inputOutput.input_masks_gpu_), Ptr(inputOutput.input_val_gpu_), Ptr(activationsInner), Ptr(header));
-    LaunchConv(stream, positionGroups, weights.InputConv, activationsInner, activationsSkip, activation);
+    if (split)
+    {
+      int numPositionsPadded = positionGroups * POSITIONS_PER_GROUP;
+      LaunchConversion(stream, kernels.SplitInput, NNBackendInputOutput.NUM_INPUT_PLANES, numPositionsPadded, Ptr(activationsInner), Ptr(winogradInputs));
+      Multiply(numPositionsPadded, splitWeights.InputConv, NNBackendInputOutput.NUM_INPUT_PLANES, numFilters);
+      LaunchConversion(stream, kernels.SplitOutput, numFilters, numPositionsPadded, Ptr(winogradOutputs), weights.InputConv.Bias, Ptr(activationsSkip), (ulong)activation);
+    }
+    else
+    {
+      LaunchConv(stream, positionGroups, weights.InputConv, activationsInner, activationsSkip, activation);
+    }
     Mark(stream, "input");
 
     // Tower.
-    bool hasSE = weights.NumSEGroups > 0;
-    foreach (FusedConvWeights.Block block in weights.Blocks)
+    if (split)
     {
-      LaunchConv(stream, positionGroups, block.Conv1, activationsSkip, activationsInner, activation);
-      LaunchConv(stream, positionGroups, block.Conv2, activationsInner, activationsOuter, (int)BaseLayerCUDA.ActivationFunction.NONE, block.SE.W1);
-      kernels.Launch(stream, kernels.SqueezeExcite, CUDAUtils.DivUp(channelGroups, 4), positionGroups, 512,
-                     (ulong)numFilters, (ulong)weights.NumSEGroups, (ulong)(numFilters / CHANNELS_PER_PARTIAL_SUM_SE),
-                     Ptr(activationsOuter), Ptr(activationsSkip), hasSE ? Ptr(hiddenSE) : 0,
-                     block.SE.B1, block.SE.W2, block.SE.B2, Ptr(activationsSkip), (ulong)activation);
+      RunTowerSplit(stream, positionGroups * POSITIONS_PER_GROUP);
     }
-
+    else
+    {
+      RunTower(stream, positionGroups);
+    }
     Mark(stream, "tower");
 
     // Policy head.
-    (ulong logits, int groupStride, int positionStride) = RunPolicyHead(stream, numPositions);
+    (ulong logits, int groupStride, int positionStride) = RunPolicyHead(stream, numPositions, split);
     Mark(stream, "policy");
 
     // Value and moves left heads.
-    LaunchPointConv(stream, positionGroups, weights.HeadConv, activationsSkip, activationsInner, activation);
+    LaunchPointConv(stream, positionGroups, weights.HeadConv, activationsSkip, activationsInner, activation, split);
     kernels.Launch(stream, kernels.HeadDense, 8, CUDAUtils.DivUp(numPositions, HEAD_POSITIONS_PER_BLOCK), 256,
                    Ptr(activationsInner), weights.HeadDense, weights.HeadDenseBias, Ptr(hiddenHeads), (ulong)activation);
     Mark(stream, "value and mlh");
@@ -427,16 +581,120 @@ internal sealed class FusedConvNetwork : IDisposable
 
 
   /// <summary>
+  /// Launches the residual blocks, using fused convolutions.
+  /// </summary>
+  void RunTower(CudaStream stream, int positionGroups)
+  {
+    int channelGroups = numFilters / GROUP;
+    bool hasSE = weights.NumSEGroups > 0;
+    foreach (FusedConvWeights.Block block in weights.Blocks)
+    {
+      LaunchConv(stream, positionGroups, block.Conv1, activationsSkip, activationsInner, activation);
+      LaunchConv(stream, positionGroups, block.Conv2, activationsInner, activationsOuter, (int)BaseLayerCUDA.ActivationFunction.NONE, block.SE.W1);
+      kernels.Launch(stream, kernels.SqueezeExcite, CUDAUtils.DivUp(channelGroups, 4), positionGroups, 512,
+                     (ulong)numFilters, (ulong)weights.NumSEGroups, (ulong)(numFilters / CHANNELS_PER_PARTIAL_SUM_SE),
+                     Ptr(activationsOuter), Ptr(activationsSkip), hasSE ? Ptr(hiddenSE) : 0,
+                     block.SE.B1, block.SE.W2, block.SE.B2, Ptr(activationsSkip), (ulong)activation);
+    }
+  }
+
+
+  /// <summary>
+  /// Launches the residual blocks, using separate multiplications and conversions.
+  /// The kernels in between two multiplications convert the results of one to the inputs of the next.
+  /// </summary>
+  void RunTowerSplit(CudaStream stream, int numPositions)
+  {
+    bool inputsNeededByPolicy = splitWeights.PolicyConvs != null;
+    LaunchConversion(stream, kernels.SplitInput, numFilters, numPositions, Ptr(activationsSkip), Ptr(winogradInputs));
+    for (int i = 0; i < weights.Blocks.Length; i++)
+    {
+      FusedConvWeights.Block block = weights.Blocks[i];
+      SplitConvWeights.Block splitBlock = splitWeights.Blocks[i];
+      bool hasSE = weights.NumSEGroups > 0;
+      bool needOutput = i < weights.Blocks.Length - 1 || inputsNeededByPolicy;
+
+      Multiply(numPositions, splitBlock.Conv1, numFilters, numFilters);
+      LaunchConversion(stream, kernels.SplitInner, numFilters, numPositions, Ptr(winogradOutputs), block.Conv1.Bias, Ptr(winogradInputs), (ulong)activation,
+                       hasSE ? Ptr(boardSums) : 0);
+      if (hasSE)
+      {
+        const int POSITIONS_PER_BLOCK = 16;
+        kernels.Launch(stream, kernels.SplitSqueeze, numFilters / SPLIT_CHANNELS_PER_BLOCK, CUDAUtils.DivUp(numPositions, POSITIONS_PER_BLOCK), 256,
+                       (ulong)numPositions, (ulong)numFilters, Ptr(boardSums), splitBlock.SqueezeWeights, Ptr(hiddenSqueeze), (ulong)weights.NumSEGroups);
+      }
+      Multiply(numPositions, splitBlock.Conv2, numFilters, numFilters);
+      LaunchConversion(stream, kernels.SplitOuter, numFilters, numPositions, Ptr(winogradOutputs), block.Conv2.Bias,
+                       Ptr(activationsSkip), needOutput ? Ptr(winogradInputs) : 0, (ulong)activation,
+                       hasSE ? Ptr(hiddenSqueeze) : 0, splitBlock.SqueezeBias, block.SE.W2, block.SE.B2, (ulong)weights.NumSEGroups);
+    }
+  }
+
+
+  /// <summary>
+  /// Launches one of the conversions which process 64 channels of a position per thread block.
+  /// The number of channels is always the first argument of these kernels.
+  /// </summary>
+  void LaunchConversion(CudaStream stream, CudaKernel kernel, int numChannels, int numPositions, params ReadOnlySpan<ulong> args)
+  {
+    const int THREADS = 128;
+    Span<ulong> allArgs = stackalloc ulong[args.Length + 1];
+    allArgs[0] = (ulong)numChannels;
+    args.CopyTo(allArgs[1..]);
+    kernels.Launch(stream, kernel, CUDAUtils.DivUp(numChannels, SPLIT_CHANNELS_PER_BLOCK), numPositions, THREADS, allArgs);
+  }
+
+
+  /// <summary>
+  /// Launches the matrix multiplications of a convolution in the Winograd domain, from winogradInputs to winogradOutputs.
+  /// Accumulation in FP32 is not only more accurate than cublasHgemmStridedBatched but also faster (up to 40% on a GB300).
+  /// </summary>
+  unsafe void Multiply(int numPositions, ulong weights, int numIn, int numOut)
+  {
+    // The declaration of this overload has an outdated type for the parameter (since version 11 cuBLAS expects values of ComputeType).
+    const cudaDataType COMPUTE_TYPE = (cudaDataType)ComputeType.Compute32F;
+
+    float one = 1;
+    float zero = 0;
+    CublasStatus status = CudaBlasNativeMethods.cublasGemmStridedBatchedEx(execContext.CuBlas.CublasHandle, Operation.NonTranspose, Operation.NonTranspose,
+                                                                           numOut, TILES_PER_POSITION * numPositions, numIn,
+                                                                           (IntPtr)(&one), new CUdeviceptr((SizeT)weights), cudaDataType.CUDA_R_16F, numOut, numOut * numIn,
+                                                                           winogradInputs.DevicePointer, cudaDataType.CUDA_R_16F,
+                                                                           FusedConvKernels.SPLIT_TILE_STRIDE, FusedConvKernels.SPLIT_FREQUENCY_STRIDE,
+                                                                           (IntPtr)(&zero), winogradOutputs.DevicePointer, cudaDataType.CUDA_R_16F,
+                                                                           FusedConvKernels.SPLIT_TILE_STRIDE, FusedConvKernels.SPLIT_FREQUENCY_STRIDE,
+                                                                           SplitConvWeights.NUM_FREQUENCIES, COMPUTE_TYPE, GemmAlgo.DefaultTensorOp);
+    if (status != CublasStatus.Success)
+    {
+      throw new Exception($"CUDA cublasGemmStridedBatchedEx error: {status}");
+    }
+  }
+
+
+  /// <summary>
   /// Launches the policy head, returning address and layout of the logits (see kernel GatherOutputs).
   /// The output of the tower remains intact, other activations are overwritten.
   /// </summary>
-  (ulong logits, int groupStride, int positionStride) RunPolicyHead(CudaStream stream, int numPositions)
+  (ulong logits, int groupStride, int positionStride) RunPolicyHead(CudaStream stream, int numPositions, bool split)
   {
     int positionGroups = NumPositionGroups(numPositions);
     if (weights.PolicyConvs != null)
     {
-      LaunchConv(stream, positionGroups, weights.PolicyConvs[0], activationsSkip, activationsInner, activation);
-      LaunchConv(stream, positionGroups, weights.PolicyConvs[1], activationsInner, activationsOuter, (int)BaseLayerCUDA.ActivationFunction.NONE);
+      if (split)
+      {
+        int numPositionsPadded = positionGroups * POSITIONS_PER_GROUP;
+        int numOut = weights.PolicyConvs[1].NumOut;
+        Multiply(numPositionsPadded, splitWeights.PolicyConvs[0], numFilters, numFilters);
+        LaunchConversion(stream, kernels.SplitInner, numFilters, numPositionsPadded, Ptr(winogradOutputs), weights.PolicyConvs[0].Bias, Ptr(winogradInputs), (ulong)activation, 0);
+        Multiply(numPositionsPadded, splitWeights.PolicyConvs[1], numFilters, numOut);
+        LaunchConversion(stream, kernels.SplitOutput, numOut, numPositionsPadded, Ptr(winogradOutputs), weights.PolicyConvs[1].Bias, Ptr(activationsOuter),
+                         (ulong)(int)BaseLayerCUDA.ActivationFunction.NONE);
+      }
+      else
+      {
+        LaunchConv(stream, positionGroups, weights.PolicyConvs[0], activationsSkip, activationsInner, activation);
+        LaunchConv(stream, positionGroups, weights.PolicyConvs[1], activationsInner, activationsOuter, (int)BaseLayerCUDA.ActivationFunction.NONE);
+      }
 
       const int POSITION_STRIDE = 8 * 2 * 2; // 8 pairs, 2 squares, 2 channels
       return (Ptr(activationsOuter), weights.PolicyConvs[1].NumOut / GROUP * WORDS_PER_ACTIVATIONS_GROUP * 2, POSITION_STRIDE);
@@ -445,8 +703,8 @@ internal sealed class FusedConvNetwork : IDisposable
     {
       // Networks with attention policy but without attention body always use SELU for the embedding.
       int dim = weights.PolicyQueriesKeys.NumOut / 2;
-      LaunchPointConv(stream, positionGroups, weights.PolicyEmbedding, activationsSkip, activationsInner, (int)BaseLayerCUDA.ActivationFunction.SELU);
-      LaunchPointConv(stream, positionGroups, weights.PolicyQueriesKeys, activationsInner, policyQueriesKeys, (int)BaseLayerCUDA.ActivationFunction.NONE);
+      LaunchPointConv(stream, positionGroups, weights.PolicyEmbedding, activationsSkip, activationsInner, (int)BaseLayerCUDA.ActivationFunction.SELU, split);
+      LaunchPointConv(stream, positionGroups, weights.PolicyQueriesKeys, activationsInner, policyQueriesKeys, (int)BaseLayerCUDA.ActivationFunction.NONE, split);
       kernels.Launch(stream, kernels.AttentionLogits, numPositions, 1, 128, (ulong)dim, Ptr(policyQueriesKeys), weights.PolicyPromotion,
                      BitConverter.SingleToUInt32Bits(1.0f / MathF.Sqrt(dim)), Ptr(policyLogits));
       return (Ptr(policyLogits), POSITIONS_PER_GROUP * ATTENTION_LOGITS, ATTENTION_LOGITS);
@@ -531,9 +789,13 @@ internal sealed class FusedConvNetwork : IDisposable
   }
 
 
-  void LaunchPointConv(CudaStream stream, int positionGroups, FusedConvWeights.PointConv conv, CudaDeviceVariable<uint> input, CudaDeviceVariable<uint> output, int activation)
-    => kernels.Launch(stream, kernels.Conv1x1, CUDAUtils.DivUp(conv.NumOut, 8 * GROUP), positionGroups, 256,
-                      (ulong)conv.NumIn, (ulong)conv.NumOut, Ptr(input), conv.Weights, conv.Bias, Ptr(output), (ulong)activation);
+  /// <summary>
+  /// Launches a 1x1 convolution. The choice between the kernels does not affect the results.
+  /// </summary>
+  void LaunchPointConv(CudaStream stream, int positionGroups, FusedConvWeights.PointConv conv, CudaDeviceVariable<uint> input, CudaDeviceVariable<uint> output, int activation, bool split)
+    => kernels.LaunchWithSharedMemory(stream, split ? kernels.SplitConv1x1 : kernels.Conv1x1, CUDAUtils.DivUp(conv.NumOut, 8 * GROUP), positionGroups, 256,
+                                      split ? FusedConvKernels.SPLIT_CONV1X1_SHARED_BYTES : 0,
+                                      (ulong)conv.NumIn, (ulong)conv.NumOut, Ptr(input), conv.Weights, conv.Bias, Ptr(output), (ulong)activation);
 
   #endregion
 
@@ -616,6 +878,7 @@ internal sealed class FusedConvNetwork : IDisposable
     }
     allocations.Clear();
 
+    ReleaseSplit();
     weights?.Release();
   }
 

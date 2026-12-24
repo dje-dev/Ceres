@@ -50,15 +50,21 @@ rem         nvcc_extra_args += '-code=' + x
 
 
 ================================================================================================
-fused_conv_kernels (kernels written for Ceres, used for networks with residual towers)
+fused_conv_kernels, split_conv_kernels (kernels written for Ceres, used for networks with residual towers)
 ================================================================================================
 
-These kernels do not depend on LC0 source code or cuBLAS. They require compute capability 8.0 or higher
+These kernels do not depend on LC0 source code. They require compute capability 8.0 or higher
 (tensor core instruction mma.sync.m16n8k16). Older devices use the original kernels above.
-See comments in fused_conv_kernels.cu for the design and data layouts, and FusedConvNetwork.cs for their use.
+See comments in the .cu files for the design and data layouts, and FusedConvNetwork.cs for their use.
 
-Users do not need a CUDA compiler: the PTX file is an embedded resource, compiled by the driver.
-To regenerate the PTX after changes of the .cu file (any recent version of nvcc, shown for Linux):
+There are two ways to evaluate the convolutions, both use the Winograd transforms in conv_helpers.h:
+  - fused_conv_kernels: transforms and matrix multiplications in a single kernel. Best on most devices, because hardly any data has to leave the chip.
+  - split_conv_kernels: matrix multiplications by cuBLAS, and separate kernels which do everything in between ("conversions").
+    Best on devices with special tensor core instructions which cuBLAS can use (datacenter Blackwell, probably Hopper) and a large and fast L2 cache.
+The faster one is determined by measurement when the first evaluator is created.
+
+Users do not need a CUDA compiler: the PTX files are embedded resources, compiled by the driver.
+To regenerate the PTX after changes of the .cu files (any recent version of nvcc, shown for Linux, same for split_conv_kernels):
 
   nvcc -ptx -O3 -std=c++17 -arch=sm_80 -ftz=true -diag-suppress 550 -o raw.ptx CU/fused_conv_kernels.cu
   sed -E '/\.pragma "used_bytes_mask/d; s/^\.version .*/.version 7.0/' raw.ptx > PTX/fused_conv_kernels.ptx
@@ -67,7 +73,7 @@ To regenerate the PTX after changes of the .cu file (any recent version of nvcc,
 The second step lowers the version of the PTX language, because otherwise the file could be loaded only by drivers
 at least as recent as the compiler (for example nvcc 13.0 generates version 9.0, which requires driver 580).
 This works because the kernels use only features of version 7.0, except for a hint (pragma) which is removed.
-The third step verifies the result.
+The third step verifies the result. The numbering of registers differs with each run of nvcc, even if nothing was changed.
 
 After changes always check:
   - accuracy against an independent FP32 evaluation (for example ONNX exported by lc0 leela2onnx),
@@ -85,8 +91,20 @@ Alternatives which were tried for the convolutions and are not worthwhile (T75 /
     (twice the error of now), but only 3% faster on an RTX PRO 2000 and slower on H100, because the weights have to be unpacked.
   - more threads per block, and requesting the data for the next step early (into the L1 cache): slower.
 
-The environment variable CERES_CUDA_FUSED can be set to 0 (never use these kernels) or 1 (always use these kernels,
-without the comparison against the original ones which is otherwise made when the first evaluator is created).
+Separate conversions, observations on a GB300 (T60 / T75 / T78 / T80, December 2026):
+  - One processor (SM) can read about 55 bytes per clock from the L2 cache but write only 24. The amount of data per processor limits the
+    conversions, not the arithmetic. Therefore the work of a position has to be distributed over many small thread blocks.
+    Squeeze and excitation would require all channels of a position in one block, this is avoided by the "board sums" (see SplitInner).
+  - One thread per tile (instead of per board) made the conversions between the convolutions of a block 20 to 45% faster.
+  - cuBLAS is both faster and more accurate if accumulating in FP32.
+  - Not worthwhile: an own multiplication kernel using the asynchronous features of datacenter Blackwell (tcgen05.mma, tensor memory, bulk copies;
+    0.8 to 1.2 times the speed of cuBLAS, which also uses these), convolution without Winograd in this way (not faster for 512 channels),
+    thread block clusters for squeeze and excitation (blocks wait for each other), two halves of a batch at the same time.
+  - Possible small gain: SplitSqueeze in parallel with the following multiplication (2% for T80, 6 to 9% for T75 at medium batch sizes).
+
+The environment variable CERES_CUDA_FUSED can be set to 0 (use only the original LC0 kernels), 1 (always fused convolutions)
+or 2 (always separate multiplications and conversions), in all three cases without the comparison otherwise made
+when the first evaluator is created.
 
 
 ================================================================================================

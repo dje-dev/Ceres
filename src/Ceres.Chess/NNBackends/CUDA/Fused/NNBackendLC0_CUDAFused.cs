@@ -25,24 +25,26 @@ using Pblczero;
 namespace Ceres.Chess.NNBackends.CUDA;
 
 /// <summary>
-/// Part of the backend related to the alternate implementation using fused kernels (see FusedConvNetwork).
+/// Part of the backend related to the alternate implementation of networks with
+/// residual towers (see FusedConvNetwork), which replaces the original one (Layers) if supported.
 ///
-/// The fused kernels are usually much faster. However on devices with very high throughput of
-/// both tensor cores and memory (for example H100) the original implementation is
-/// faster for some networks and batch sizes. Therefore both are timed when the first backend for a
+/// This offers two ways to evaluate the convolutions, fused kernels or separate matrix multiplications by cuBLAS ("split").
+/// The latter are usually slower, except on devices with very high throughput of both tensor cores and memory (for example GB300 or H100),
+/// depending on the network and the batch size. Therefore both are timed when the first backend for a
 /// network and device is created, and the faster one is used for each batch size.
 /// </summary>
 public partial class NNBackendLC0_CUDA
 {
   /// <summary>
-  /// Implementation using fused kernels (or null if not supported for this network or device).
+  /// Alternate implementation (or null if not supported for this network or device).
   /// </summary>
   FusedConvNetwork fusedNetwork;
 
   /// <summary>
-  /// Graphs for the chunks of fusedNetwork.
+  /// Graphs for the chunks of fusedNetwork, with fused convolutions or with separate multiplications.
   /// </summary>
   NNBackendCUDAGraphSet fusedGraphSet;
+  NNBackendCUDAGraphSet splitGraphSet;
 
   /// <summary>
   /// If the original implementation (Layers) has been loaded.
@@ -50,12 +52,12 @@ public partial class NNBackendLC0_CUDA
   bool originalLoaded;
 
   /// <summary>
-  /// If the fused implementation is to be used, for each of comparisonBatchSizes (null if always to be used when available).
+  /// If separate multiplications are to be used, for each of comparisonBatchSizes (null if never).
   /// </summary>
-  bool[] useFusedForSize;
+  bool[] useSplitForSize;
 
   /// <summary>
-  /// Batch sizes at which implementations are compared. The decision also applies
+  /// Batch sizes at which the alternatives are compared. The decision also applies
   /// to batches between the prior size and this size, and the last one to all larger batches.
   /// </summary>
   static readonly int[] comparisonBatchSizes = [4, 8, 16, 24, 32, 48, 64, 80, 96, 128, 160, 192, 256, 384, 512, 768, 1024];
@@ -67,13 +69,13 @@ public partial class NNBackendLC0_CUDA
 
 
   /// <summary>
-  /// If a batch of specified size is to be evaluated by the fused implementation.
+  /// If a batch of specified size is to be evaluated with separate multiplications.
   /// </summary>
-  bool UseFused(int batchSize)
+  bool UseSplit(int batchSize)
   {
-    if (fusedNetwork == null || !originalLoaded || useFusedForSize == null)
+    if (useSplitForSize == null)
     {
-      return fusedNetwork != null;
+      return false;
     }
 
     int index = 0;
@@ -81,12 +83,12 @@ public partial class NNBackendLC0_CUDA
     {
       index++;
     }
-    return useFusedForSize[index];
+    return useSplitForSize[index];
   }
 
 
   /// <summary>
-  /// Creates the fused implementation. In case of any failure (such as a driver not able to
+  /// Creates the alternate implementation. In case of any failure (such as a driver not able to
   /// compile the kernels) a message is output and the original implementation will be used.
   /// </summary>
   void TryCreateFusedNetwork(LC0LegacyWeights weights)
@@ -96,9 +98,23 @@ public partial class NNBackendLC0_CUDA
       // Weights can be shared only if for same network on same device.
       bool canShare = ReferenceBackend != null && ReferenceBackend.GPUID == GPUID && ReferenceBackend.Net.FileName == Net.FileName;
       ExecContext.ReferenceLayers = null;
-      fusedNetwork = new FusedConvNetwork(ExecContext, weights, Layers, deviceProperties, MaxBatchSize,
-                                          inputOutput, moveMasksGPU, outputMaskedPoliciesGPU, networkOutputs,
-                                          canShare ? ReferenceBackend.fusedNetwork : null);
+
+      FusedConvNetwork Create(bool prepareSplit)
+        => new(ExecContext, weights, Layers, deviceProperties, MaxBatchSize,
+               inputOutput, moveMasksGPU, outputMaskedPoliciesGPU, networkOutputs,
+               prepareSplit, canShare ? ReferenceBackend.fusedNetwork : null);
+
+      bool splitNeeded = SplitNeeded();
+      try
+      {
+        fusedNetwork = Create(splitNeeded);
+      }
+      catch (Exception exc) when (splitNeeded)
+      {
+        // Possibly there is enough memory without the resources for separate multiplications.
+        Console.WriteLine($"Note: separate matrix multiplications not available on GPU {GPUID}, using fused convolution kernels. {exc.Message}");
+        fusedNetwork = Create(false);
+      }
     }
     catch (Exception exc)
     {
@@ -109,80 +125,72 @@ public partial class NNBackendLC0_CUDA
 
 
   /// <summary>
-  /// Loads the original implementation. If this fails (typically because of insufficient memory)
-  /// although the fused implementation is available, then only the latter will be used.
+  /// Loads the original implementation.
   /// </summary>
   void LoadOriginal(Net net, LC0LegacyWeights weights)
   {
-    try
-    {
-      // Layers of the reference can be used only if these are (still) loaded.
-      ExecContext.ReferenceLayers = ReferenceBackend is { originalLoaded: true } ? ReferenceBackend.Layers : null;
-      AllocateGPUMemory(net, weights);
-      Layers.BuildNetworkAndLoadWeights(ExecContext, weights, NNBackendInputOutput.NUM_INPUT_PLANES);
-      originalLoaded = true;
-    }
-    catch (Exception exc) when (fusedNetwork != null)
-    {
-      Console.WriteLine($"Note: original implementation not available for comparison on GPU {GPUID}, using fused convolution kernels. {exc.Message}");
-      Layers.Dispose();
-      networkInputs?.Dispose();
-      networkInputs = null;
-      useFusedForSize = null;
-    }
+    // Layers of the reference can be used only if these are loaded.
+    ExecContext.ReferenceLayers = ReferenceBackend is { originalLoaded: true } ? ReferenceBackend.Layers : null;
+    AllocateGPUMemory(net, weights);
+    Layers.BuildNetworkAndLoadWeights(ExecContext, weights, NNBackendInputOutput.NUM_INPUT_PLANES);
+    originalLoaded = true;
   }
 
 
   /// <summary>
-  /// If a comparison is necessary (and thus the original implementation has to be loaded in addition).
+  /// If the evaluation with separate multiplications is needed, either because it
+  /// will be used or because it is not yet known if it is faster.
   /// </summary>
-  bool ComparisonNeeded()
+  bool SplitNeeded()
   {
-    if (FusedConvNetwork.Forced)
+    if (FusedConvNetwork.FusedForced || FusedConvNetwork.SplitForced)
     {
-      return false;
+      return FusedConvNetwork.SplitForced;
     }
 
-    // Results are the same for the same network on the same device (null if the fused implementation is always better).
-    return !priorComparisons.TryGetValue((GPUID, Net.FileName, MaxBatchSize), out useFusedForSize) || useFusedForSize != null;
+    // Results are the same for the same network on the same device (null if fused convolutions are always better).
+    return !priorComparisons.TryGetValue((GPUID, Net.FileName, MaxBatchSize), out bool[] priorResult) || priorResult != null;
   }
 
 
   /// <summary>
-  /// Compares speed of the implementations (unless already known) and
-  /// releases the original one if it is not needed.
+  /// Determines for which batch sizes separate multiplications are faster (unless already known),
+  /// and releases everything related to these if never used.
   /// </summary>
   void CompareImplementations()
   {
-    if (fusedNetwork == null || !originalLoaded)
+    if (fusedNetwork == null || !fusedNetwork.HasSplit)
     {
       return;
     }
 
-    if (useFusedForSize == null)
+    if (FusedConvNetwork.SplitForced)
     {
-      useFusedForSize = priorComparisons.GetOrAdd((GPUID, Net.FileName, MaxBatchSize), _ => MeasureImplementations());
+      useSplitForSize = new bool[comparisonBatchSizes.Length];
+      Array.Fill(useSplitForSize, true);
+      return;
     }
 
-    if (useFusedForSize == null)
+    useSplitForSize = priorComparisons.GetOrAdd((GPUID, Net.FileName, MaxBatchSize), _ => MeasureImplementations());
+    if (useSplitForSize == null)
     {
-      ReleaseOriginal();
+      ReleaseSplit();
     }
   }
 
 
   /// <summary>
-  /// Returns for each of comparisonBatchSizes if the fused implementation is to be used, or null if this is true for all.
+  /// Returns for each of comparisonBatchSizes if separate multiplications are to be used, or null if this is false for all.
   /// </summary>
   bool[] MeasureImplementations()
   {
-    bool[] useFused = new bool[comparisonBatchSizes.Length];
+    bool[] useSplit = new bool[comparisonBatchSizes.Length];
 
-    double Time(int batchSize, bool fused)
+    double Time(int batchSize, bool split)
     {
       const int NUM_RUNS = 3;
-      Array.Fill(useFused, fused);
-      useFusedForSize = useFused;
+      Array.Fill(useSplit, split);
+      useSplitForSize = useSplit;
 
       double best = double.MaxValue;
       for (int i = 0; i <= NUM_RUNS; i++)
@@ -199,38 +207,44 @@ public partial class NNBackendLC0_CUDA
 
     try
     {
-      // Usually the advantage is large, then avoid a full comparison.
-      const double CLEAR_ADVANTAGE = 0.80;
+      // On most devices the fused convolutions have a clear advantage, then avoid a full comparison.
+      const double CLEAR_ADVANTAGE = 0.90;
       int sizeLarge = Math.Min(256, MaxBatchSize);
       int sizeMedium = Math.Min(64, MaxBatchSize);
-      if (Time(sizeLarge, true) < CLEAR_ADVANTAGE * Time(sizeLarge, false)
-       && Time(sizeMedium, true) < CLEAR_ADVANTAGE * Time(sizeMedium, false))
+      if (Time(sizeLarge, false) < CLEAR_ADVANTAGE * Time(sizeLarge, true)
+       && Time(sizeMedium, false) < CLEAR_ADVANTAGE * Time(sizeMedium, true))
       {
         return null;
       }
 
-      // If about equal prefer the fused implementation, because it is more accurate and its results do not depend on
+      // If about equal prefer the fused convolutions, because their results do not depend on
       // the batch size. This also makes the outcome more consistent between runs.
       const double MAX_DISADVANTAGE = 1.05;
       bool[] result = new bool[comparisonBatchSizes.Length];
       for (int i = 0; i < result.Length; i++)
       {
         int batchSize = Math.Min(comparisonBatchSizes[i], MaxBatchSize);
-        result[i] = Time(batchSize, true) <= MAX_DISADVANTAGE * Time(batchSize, false);
+        result[i] = Time(batchSize, false) > MAX_DISADVANTAGE * Time(batchSize, true);
       }
-      return Array.TrueForAll(result, r => r) ? null : result;
+      return Array.TrueForAll(result, r => !r) ? null : result;
+    }
+    catch (Exception exc) when (useSplit[0])
+    {
+      // Failure of the evaluation with separate multiplications (such as insufficient memory for graphs), the other one still can be used.
+      Console.WriteLine($"Note: evaluation with separate matrix multiplications failed on GPU {GPUID}, using fused convolution kernels. {exc.Message}");
+      return null;
     }
     finally
     {
-      useFusedForSize = null;
+      useSplitForSize = null;
     }
   }
 
 
   /// <summary>
-  /// Releases all resources used only by the original implementation.
+  /// Releases all resources used only for separate multiplications.
   /// </summary>
-  void ReleaseOriginal()
+  void ReleaseSplit()
   {
     // Must not coincide with evaluations on this device, or with the capture of a graph on any device.
     lock (ExecContext.Device.ExecLockObj)
@@ -238,12 +252,9 @@ public partial class NNBackendLC0_CUDA
       ExecContext.Device.GraphCaptureRWLock.EnterReadLock();
       try
       {
-        graphSet?.Dispose();
-        graphSet = null;
-        Layers.Dispose();
-        networkInputs?.Dispose();
-        networkInputs = null;
-        originalLoaded = false;
+        splitGraphSet?.Dispose();
+        splitGraphSet = null;
+        fusedNetwork.ReleaseSplit();
       }
       finally
       {
@@ -258,13 +269,18 @@ public partial class NNBackendLC0_CUDA
   /// </summary>
   void RunFusedNetwork(int batchSize)
   {
+    bool split = UseSplit(batchSize);
     for (int numDone = 0; numDone < batchSize;)
     {
-      int chunkSize = fusedNetwork.NextChunkSize(batchSize - numDone);
-      NNBackendCUDAGraph graph = UseGraphs ? fusedGraphSet.GetGraphForBatchSize(ExecContext, chunkSize) : null;
+      int chunkSize = fusedNetwork.NextChunkSize(batchSize - numDone, split);
+      NNBackendCUDAGraph graph = UseGraphs ? (split ? splitGraphSet : fusedGraphSet).GetGraphForBatchSize(ExecContext, chunkSize) : null;
       if (graph != null)
       {
         graph.RunGraph(ExecContext.Stream, chunkSize);
+      }
+      else if (split)
+      {
+        fusedNetwork.RunChunkSplit(ExecContext.Stream, chunkSize);
       }
       else
       {
@@ -280,15 +296,16 @@ public partial class NNBackendLC0_CUDA
   /// </summary>
   bool GraphsNeedConstruction(int batchSize)
   {
-    if (!UseFused(batchSize))
+    if (fusedNetwork == null)
     {
       return graphSet.GraphForBatchSizeNeedsConstruction(batchSize);
     }
 
+    bool split = UseSplit(batchSize);
     for (int numDone = 0; numDone < batchSize;)
     {
-      int chunkSize = fusedNetwork.NextChunkSize(batchSize - numDone);
-      if (fusedGraphSet.GraphForBatchSizeNeedsConstruction(chunkSize))
+      int chunkSize = fusedNetwork.NextChunkSize(batchSize - numDone, split);
+      if ((split ? splitGraphSet : fusedGraphSet).GraphForBatchSizeNeedsConstruction(chunkSize))
       {
         return true;
       }

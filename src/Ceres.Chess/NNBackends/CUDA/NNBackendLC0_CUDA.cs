@@ -388,7 +388,7 @@ namespace Ceres.Chess.NNBackends.CUDA
         TryCreateFusedNetwork(weights);
       }
 
-      if (fusedNetwork == null || ComparisonNeeded())
+      if (fusedNetwork == null)
       {
         LoadOriginal(net, weights);
       }
@@ -661,7 +661,7 @@ namespace Ceres.Chess.NNBackends.CUDA
         InputsCopyToDeviceFinished.Set();
       }
 
-      if (UseFused(batchSize))
+      if (fusedNetwork != null)
       {
         RunFusedNetwork(batchSize);
         WaitOkToFillResults();
@@ -785,7 +785,7 @@ namespace Ceres.Chess.NNBackends.CUDA
       io.InputBoardMasks.CopyToDeviceAsync(io.input_masks_gpu_, 112 * batchSize, ExecContext.Stream);
       io.InputBoardValues.CopyToDeviceAsync(io.input_val_gpu_, 112 * batchSize, ExecContext.Stream);
 
-      if (UseFused(batchSize))
+      if (fusedNetwork != null)
       {
         // Expansion is part of the evaluation of each chunk.
         fusedNetwork.StartBatch(ExecContext.Stream, batchSize);
@@ -810,7 +810,7 @@ namespace Ceres.Chess.NNBackends.CUDA
     /// <param name="batchSize"></param>
     public void SetCommonBatchSize(int? batchSize)
     {
-      if (batchSize.HasValue && UseGraphs && !UseFused(batchSize.Value))
+      if (batchSize.HasValue && UseGraphs && originalLoaded)
       {
         graphSet.EnsureGraphOfSizeCreated(ExecContext, batchSize.Value);
       }
@@ -866,6 +866,10 @@ namespace Ceres.Chess.NNBackends.CUDA
       if (fusedNetwork != null)
       {
         fusedGraphSet = new NNBackendCUDAGraphSet(fusedNetwork.RunChunk, fusedNetwork.ChunkSizes);
+        if (fusedNetwork.HasSplit)
+        {
+          splitGraphSet = new NNBackendCUDAGraphSet(fusedNetwork.RunChunkSplit, fusedNetwork.SplitChunkSizes);
+        }
       }
 
       if (!originalLoaded)
@@ -968,6 +972,7 @@ namespace Ceres.Chess.NNBackends.CUDA
 
           graphSet?.Dispose();
           fusedGraphSet?.Dispose();
+          splitGraphSet?.Dispose();
           fusedNetwork?.Dispose();
 
           moveMasksGPU?.Dispose();
