@@ -254,6 +254,7 @@ namespace Ceres.Chess.NNEvaluators.Ceres
         Policy1Temperature = baseOptions.Policy1Temperature,
         Policy2Temperature = baseOptions.Policy2Temperature,
         Policy2BlendLogits = baseOptions.Policy2BlendLogits,
+        ActionTemperature = baseOptions.ActionTemperature,
         PVExtensionDepth = baseOptions.PVExtensionDepth,
         UseMiddlegameSlowdown = baseOptions.UseMiddlegameSlowdown,
         EnableCUDAGraphs = baseOptions.EnableCUDAGraphs,

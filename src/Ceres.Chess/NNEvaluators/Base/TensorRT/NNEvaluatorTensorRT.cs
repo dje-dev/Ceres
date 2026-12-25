@@ -163,7 +163,7 @@ public class NNEvaluatorTensorRT : NNEvaluator
   private int qDevUpperSize;
   private bool hasQDeviation;
 
-  // Per-position size for action tensor (TPGRecord.MAX_MOVES * 3 elements per position)
+  // Per-position size for action tensor (1858 possible moves * 3 elements per position)
   private int actionSizePerPos;
   private readonly bool hasAction;
 
@@ -873,7 +873,7 @@ public class NNEvaluatorTensorRT : NNEvaluator
       }
 
       ExtractSubBatchResultsNative(globalStartPosition, positionCount, engineBatchSize,
-                                   threadLocalOutputFloatBuffer, w, l, w2, l2, m, uncV, uncP, policies,
+                                   threadLocalOutputFloatBuffer, rawOutputPtr, w, l, w2, l2, m, uncV, uncP, policies,
                                    pol2, actions,
                                    plyBinMove, plyBinCapture, punimSelf, punimOpponent,
                                    extraStat0, extraStat1,
@@ -1095,7 +1095,7 @@ public class NNEvaluatorTensorRT : NNEvaluator
 
 
   /// <summary>
-  /// Converts the output heads from FP16 to float, EXCEPT the large policy head, and only
+  /// Converts the output heads from FP16 to float, EXCEPT the large policy and action heads, and only
   /// for the used positions [0, count).
   /// </summary>
   /// <remarks>
@@ -1114,7 +1114,7 @@ public class NNEvaluatorTensorRT : NNEvaluator
       int sizePerPos = (int)(outputInfos[t].Size / largestEngineBatchSize);
       int tensorSize = engineBatchSize * sizePerPos;
 
-      if (t != policyTensorIndex && sizePerPos > 0)
+      if (t != policyTensorIndex && !(hasAction && t == actionTensorIndex) && sizePerPos > 0)
       {
         int n = count * sizePerPos;
         ReadOnlySpan<Half> sourceSlice = rawSpan.Slice(currentOffset, n);
@@ -1210,8 +1210,8 @@ public class NNEvaluatorTensorRT : NNEvaluator
   /// Extract results from a sub-batch output buffer for native inputs.
   /// Uses posMoveIsLegal callback instead of batch.Moves for policy extraction.
   /// </summary>
-  private void ExtractSubBatchResultsNative(int startPos, int count, int engineBatchSize,
-                                            float[] subBatchOutput,
+  private unsafe void ExtractSubBatchResultsNative(int startPos, int count, int engineBatchSize,
+                                            float[] subBatchOutput, IntPtr rawHalfPtr,
                                             FP16[] w, FP16[] l, FP16[] w2, FP16[] l2, FP16[] m, FP16[] uncV, FP16[] uncP,
                                             CompressedPolicyVector[] policies,
                                             CompressedPolicyVector[] policies2,
@@ -1313,57 +1313,12 @@ public class NNEvaluatorTensorRT : NNEvaluator
       indices = indices.Slice(0, numMoves);
       logits = logits.Slice(0, numMoves);
 
-      // ===== Extract Action WDL (if present) =====
+      // ===== Extract Action (if present) =====
       // IMPORTANT: Must extract actions BEFORE CompressedPolicyVector.Initialize,
       // because Initialize sorts the indices span in-place (when alreadySorted: false).
       if (hasAction)
       {
-        int posActionOffset = offsets.Action + i * actionSizePerPos;
-        ReadOnlySpan<float> actionLogits = subBatchOutput.AsSpan().Slice(posActionOffset, actionSizePerPos);
-
-        // Cap at NUM_MOVE_SLOTS to match CompressedActionVector's inline-array capacity
-        // (matches the truncation already performed by CompressedPolicyVector.Initialize).
-        int mvLimit = Math.Min(numMoves, CompressedPolicyVector.NUM_MOVE_SLOTS);
-
-        // Extract action WDL for each legal move using nnIndex (analogous to policy)
-        for (int mv = 0; mv < mvLimit; mv++)
-        {
-          int nnIndex = indices[mv]; // Use nnIndex to index into action tensor [1858, 3]
-          // Defensive: policy loop already handles nnIndex < 0 by using NegativeInfinity logit,
-          // so write default here to keep the action slot index-aligned with the policy slot
-          // prior to SortWithActions inside CompressedPolicyVector.Initialize.
-          if (nnIndex < 0 || 3 * nnIndex + 2 >= actionSizePerPos)
-          {
-            actions[resultIndex][mv] = default;
-            continue;
-          }
-          int baseActionIndex = 3 * nnIndex;
-
-          float a0 = actionLogits[baseActionIndex];     // W logit
-          float a1 = actionLogits[baseActionIndex + 1]; // D logit
-          float a2 = actionLogits[baseActionIndex + 2]; // L logit
-
-          // Numerically stable softmax with optional temperature scaling
-          float actionLogitMax = MathF.Max(MathF.Max(a0, a1), a2);
-          float expW, expD, expL;
-          if (actionTemperature != 1.0f)
-          {
-            float invActionTemp = 1.0f / actionTemperature;
-            expW = MathF.Exp((a0 - actionLogitMax) * invActionTemp);
-            expD = MathF.Exp((a1 - actionLogitMax) * invActionTemp);
-            expL = MathF.Exp((a2 - actionLogitMax) * invActionTemp);
-          }
-          else
-          {
-            expW = MathF.Exp(a0 - actionLogitMax);
-            expD = MathF.Exp(a1 - actionLogitMax);
-            expL = MathF.Exp(a2 - actionLogitMax);
-          }
-          float actionSum = expW + expD + expL;
-
-          // Store (W_prob, L_prob) - D is derived as 1 - W - L
-          actions[resultIndex][mv] = ((Half)(expW / actionSum), (Half)(expL / actionSum));
-        }
+        ExtractActions((Half*)rawHalfPtr + offsets.Action + i * actionSizePerPos, indices, ref actions[resultIndex], actionTemperature);
       }
 
       bool policyInitialized = false;
@@ -1926,10 +1881,10 @@ public class NNEvaluatorTensorRT : NNEvaluator
     {
       ReadOnlySpan<Half> rawSpan = new ReadOnlySpan<Half>((void*)rawOutputPtr, outputElementCount);
 
-      // Convert every head except policy to float, for the used positions only. The policy head is
-      // not converted: extraction reads only the handful of legal-move logits it needs directly
-      // from this Half buffer ((float)Half is exact), so converting all ~1858 entries per position
-      // would be pure waste.
+      // Convert every head except policy and action to float, for the used positions only. These two are
+      // not converted: extraction reads only the handful of legal-move values it needs directly
+      // from this Half buffer ((float)Half is exact), so converting all ~1858 (policy) or ~5574 (action)
+      // entries per position would be pure waste.
       //
       // The NaN check for those heads is performed inside the same walk (and substitutes 0), rather
       // than as a separate dense pass over the whole raw buffer — see the method's remarks. The
@@ -2182,6 +2137,56 @@ public class NNEvaluatorTensorRT : NNEvaluator
 
 
   /// <summary>
+  /// Extracts the action head for the legal moves of one position. Like the policy head, this head is not
+  /// converted to float as a whole: only the values needed are read directly from the FP16 output buffer.
+  /// The slots written are aligned with the moves in the indices span.
+  /// </summary>
+  /// <param name="actionHalf">first element of the action output of this position</param>
+  /// <param name="indices">index in the policy output of each legal move, negative if not representable</param>
+  /// <param name="actions">receives win and loss probability of each legal move</param>
+  /// <param name="actionTemperature"></param>
+  private unsafe void ExtractActions(Half* actionHalf, ReadOnlySpan<int> indices, ref CompressedActionVector actions, float actionTemperature)
+  {
+    // Cap at NUM_MOVE_SLOTS to match CompressedActionVector's inline-array capacity
+    // (matches the truncation already performed by CompressedPolicyVector.Initialize).
+    int numMoves = Math.Min(indices.Length, CompressedPolicyVector.NUM_MOVE_SLOTS);
+
+    float inverseTemperature = 1.0f / actionTemperature;
+    for (int mv = 0; mv < numMoves; mv++)
+    {
+      // IndexNeuralNet can return -1 for moves that are not representable in the NN format. The policy extraction
+      // handles this with a NegativeInfinity logit. Write default here to keep the action slot index-aligned with
+      // the policy slot prior to SortWithActions inside CompressedPolicyVector.Initialize.
+      int nnIndex = indices[mv];
+      if (nnIndex < 0 || 3 * nnIndex + 2 >= actionSizePerPos)
+      {
+        actions[mv] = default;
+        continue;
+      }
+
+      float w = (float)actionHalf[3 * nnIndex];
+      float d = (float)actionHalf[3 * nnIndex + 1];
+      float l = (float)actionHalf[3 * nnIndex + 2];
+
+      // Replace NaN by 0, as for the other heads.
+      w = float.IsNaN(w) ? 0 : w;
+      d = float.IsNaN(d) ? 0 : d;
+      l = float.IsNaN(l) ? 0 : l;
+
+      // Numerically stable softmax with optional temperature scaling
+      float max = MathF.Max(MathF.Max(w, d), l);
+      float expW = MathF.Exp((w - max) * inverseTemperature);
+      float expD = MathF.Exp((d - max) * inverseTemperature);
+      float expL = MathF.Exp((l - max) * inverseTemperature);
+      float sum = expW + expD + expL;
+
+      // Store (W_prob, L_prob) - D is derived as 1 - W - L
+      actions[mv] = ((Half)(expW / sum), (Half)(expL / sum));
+    }
+  }
+
+
+  /// <summary>
   /// Extract results from a sub-batch output buffer into the result arrays.
   /// Uses parallel processing for all per-position extractions (values, policies, etc.)
   /// for improved performance, matching the pattern used in the ONNX backend.
@@ -2310,58 +2315,12 @@ public class NNEvaluatorTensorRT : NNEvaluator
         }
       }
 
-      // ===== Extract Action WDL (if present) =====
+      // ===== Extract Action (if present) =====
       // IMPORTANT: Must extract actions BEFORE CompressedPolicyVector.Initialize,
       // because Initialize sorts the indices span in-place (when alreadySorted: false).
       if (hasAction)
       {
-        int posActionOffset = offsets.Action + i * actionSizePerPos;
-        ReadOnlySpan<float> actionLogits = subBatchOutput.AsSpan().Slice(posActionOffset, actionSizePerPos);
-
-        // Cap at NUM_MOVE_SLOTS to match CompressedActionVector's inline-array capacity
-        // (matches the truncation already performed by CompressedPolicyVector.Initialize).
-        int mvLimit = Math.Min(numMoves, CompressedPolicyVector.NUM_MOVE_SLOTS);
-
-        // Extract action WDL for each legal move using nnIndex (analogous to policy)
-        for (int mv = 0; mv < mvLimit; mv++)
-        {
-          int nnIndex = indices[mv]; // Use nnIndex to index into action tensor [1858, 3]
-          // IndexNeuralNet can return -1 for moves that are not representable in the NN format;
-          // the adjacent policy loop already handles this via NegativeInfinity logit. Write
-          // default here to keep the action slot index-aligned with the policy slot prior to
-          // SortWithActions inside CompressedPolicyVector.Initialize.
-          if (nnIndex < 0 || 3 * nnIndex + 2 >= actionSizePerPos)
-          {
-            actions[resultIndex][mv] = default;
-            continue;
-          }
-          int baseActionIndex = 3 * nnIndex;
-
-          float a0 = actionLogits[baseActionIndex];     // W logit
-          float a1 = actionLogits[baseActionIndex + 1]; // D logit
-          float a2 = actionLogits[baseActionIndex + 2]; // L logit
-
-          // Numerically stable softmax with optional temperature scaling
-          float actionLogitMax = MathF.Max(MathF.Max(a0, a1), a2);
-          float expW, expD, expL;
-          if (actionTemperature != 1.0f)
-          {
-            float invActionTemp = 1.0f / actionTemperature;
-            expW = MathF.Exp((a0 - actionLogitMax) * invActionTemp);
-            expD = MathF.Exp((a1 - actionLogitMax) * invActionTemp);
-            expL = MathF.Exp((a2 - actionLogitMax) * invActionTemp);
-          }
-          else
-          {
-            expW = MathF.Exp(a0 - actionLogitMax);
-            expD = MathF.Exp(a1 - actionLogitMax);
-            expL = MathF.Exp(a2 - actionLogitMax);
-          }
-          float actionSum = expW + expD + expL;
-
-          // Store (W_prob, L_prob) - D is derived as 1 - W - L
-          actions[resultIndex][mv] = ((Half)(expW / actionSum), (Half)(expL / actionSum));
-        }
+        ExtractActions((Half*)rawHalfPtr + offsets.Action + i * actionSizePerPos, indices, ref actions[resultIndex], actionTemperature);
       }
 
       SideType side = positions.Span[batchIndex].SideToMove;

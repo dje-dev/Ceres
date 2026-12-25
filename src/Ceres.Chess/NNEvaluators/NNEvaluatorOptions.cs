@@ -128,6 +128,7 @@ namespace Ceres.Chess.NNEvaluators
         Policy1Temperature = policy1Temperature,
         Policy2Temperature = policy2Temperature,
         Policy2BlendLogits = policy2BlendLogits,
+        ActionTemperature = actionTemperature,
         PVExtensionDepth = (int)pvExtensionDepth,
         EnableCUDAGraphs = useCUDAGraphs,
         PolicyUncertaintyTemperatureScalingFactor = policyUncertaintyScaling,
