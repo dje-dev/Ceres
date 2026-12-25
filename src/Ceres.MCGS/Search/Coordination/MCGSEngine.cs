@@ -108,6 +108,14 @@ public partial class MCGSEngine
   public GraphRootToSearchRootNodeInfo[] SearchRootPathFromGraphRoot { get; internal set; }
 
   public GNode SearchRootNode { get; internal set; }
+
+  /// <summary>
+  /// Current strength of the Cold Posterior Backup (ParamsSearch.ColdPosteriorStrength), 
+  /// refreshed at the start of every batch.
+  /// 0 = off (plain averages).
+  /// </summary>
+  internal float ColdPosteriorStrength;
+
   public MGPosition SearchRootPosMG;
 
   /// <summary>

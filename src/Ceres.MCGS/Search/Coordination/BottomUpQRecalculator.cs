@@ -236,7 +236,7 @@ public sealed class BottomUpQRecalculator
           }
 
           double oldQ = node.Q;
-          double newQ = QRecomputeHelper.RecomputeNodeQ(node, snapshot, paramsSelect, regularizedBackupActive);
+          double newQ = QRecomputeHelper.RecomputeNodeQ(node, snapshot, paramsSelect, regularizedBackupActive, Engine);
 
           // Recompute the (display-only) draw probability D from the D snapshot, in tandem with Q.
           // Delta stats below track Q only; D is maintained for free off the same sweep.

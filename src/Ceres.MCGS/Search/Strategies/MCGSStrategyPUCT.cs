@@ -723,11 +723,24 @@ public sealed class MCGSStrategyPUCT : MCGSSelectBackupStrategyBase
     }
     else
     {
-      double oldWPure = startN == 0 ? 0 : node.ComputeQPure() * startN;
-      double newWPure = oldWPure + deltaW;
-      double newQPure = newWPure / (startN + deltaN);
+      float coldPosteriorStrength = Engine.ColdPosteriorStrength;
+      if (coldPosteriorStrength > 0 && startN > 0)
+      {
+        // Cold Posterior Backup: recompute from all edges (deltaW, in units of visits, is not used).
+        node.ResetQColdPosterior(ParamsSearch, coldPosteriorStrength, refreshSiblingDuringBackupToNode);
+      }
+      else
+      {
+        double oldWPure = startN == 0 ? 0 : node.ComputeQPure() * startN;
+        double newWPure = oldWPure + deltaW;
+        double newQPure = newWPure / (startN + deltaN);
 
-      node.ResetNodeQUsingNewQPure(newQPure, refreshSiblingDuringBackupToNode);
+        node.ResetNodeQUsingNewQPure(newQPure, refreshSiblingDuringBackupToNode);
+        if (coldPosteriorStrength > 0)
+        {
+          node.SetMeanWeightPerVisit(GNode.EvaluationWeight(node.UncertaintyValue, ParamsSearch.ColdPosteriorUncertaintyScale, ParamsSearch.ColdPosteriorUncertaintyFloor));
+        }
+      }
 
       // Update D using running average.
       double oldDSum = node.D * startN;

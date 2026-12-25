@@ -707,6 +707,95 @@ public record ParamsSearch
   /// </summary>
   public bool TrackLeafValueVolatility = false;
 
+
+  #region Cold Posterior Backup
+
+  /// <summary>
+  /// Master switch of the Cold Posterior Backup: explore warm, judge cold. 
+  /// PUCT explores as before, but positions are judged by a
+  /// policy about 8 times colder than the one which explores. 
+  /// The Q of a node is then no longer the plain average over its visits, but
+  ///
+  ///   Q = (1 - share) * [average in which network evaluations count less if the network is unsure about them]
+  ///     +      share  * [value of cold posterior over visited moves, proportional to P * exp(Q * sqrt(N) / temperature)]
+  ///
+  /// and the final move choice (BestMoveMode TopQIfSufficientN) also considers visits and prior.
+  /// Visits which only served to rule out bad moves then dilute the value of a node less.
+  /// Priors, PUCT and visit counts are unchanged. See GNode.ColdPosterior.cs.
+  ///
+  /// The other parameters of this region have an effect only if this switch is on, and need no tuning for ordinary use.
+  /// Node values are not affected if the TPS backup is active (ParamsSelect.TPS_Mode).
+  ///
+  /// Measured at 1000 nodes per move against Stockfish 19: about +40 Elo (networks 256x10 and 512x15, share 0.5).
+  /// The gain shrinks in longer searches and is unknown beyond 10,000 nodes (therefore ColdPosteriorFadeStartN).
+  /// Computing time: 1% to 5% more.
+  /// </summary>
+  public bool EnableColdPosteriorBackup = false;
+
+  /// <summary>
+  /// Share of the value of the cold posterior in the Q of a node (0 to 1).
+  /// 0.33 suits all tested lengths. The best share falls slowly from about 0.45 for searches of 1000 nodes to about 0.3 at 10,000,
+  /// but between 0.25 and 0.5 the differences are small.
+  /// Do not go above 0.6: the search then turns away from moves because of single lucky replies which are never checked
+  /// (0.75 loses more than half of the gain, 1.0 is much weaker than the plain average).
+  /// </summary>
+  public float ColdPosteriorShare = 0.33f;
+
+  /// <summary>
+  /// Temperature constant of the cold posterior, P * exp(Q * sqrt(N) / ColdPosteriorTemperature) with N = visits of the node.
+  /// Values of 0.06 to 0.3 were about equally good, 0.5 slightly and 1.0 clearly worse.
+  /// (At about 2 its value equals the plain average: that is the temperature at which PUCT explores.)
+  /// </summary>
+  public float ColdPosteriorTemperature = 0.25f;
+
+  /// <summary>
+  /// Every network evaluation has the weight ColdPosteriorUncertaintyScale / (value uncertainty + ColdPosteriorUncertaintyFloor) in the average.
+  /// The scale makes the mean weight about 1, because exact results (terminal positions, draws by repetition) have weight 1.
+  /// 0 = all weights 1. Use 0 for Ceres networks whose uncertainty output was not trained (loss weight 0, output nearly constant).
+  /// Networks without such an output (for example Lc0) need no change, their weights are always 1.
+  /// </summary>
+  public float ColdPosteriorUncertaintyScale = 0.18f;
+
+  /// <summary>
+  /// See ColdPosteriorUncertaintyScale. Limits the weight of a single evaluation (here to 1.8).
+  /// </summary>
+  public float ColdPosteriorUncertaintyFloor = 0.1f;
+
+  /// <summary>
+  /// Full strength of the Cold Posterior Backup up to this number of visits of the search root, then falling with the logarithm of the visits to
+  /// nothing at ColdPosteriorFadeEndN. From there on the plain average is used, without extra computing time. 0 = no fading.
+  /// </summary>
+  public int ColdPosteriorFadeStartN = 10_000;
+
+  /// <summary>
+  /// See ColdPosteriorFadeStartN.
+  /// </summary>
+  public int ColdPosteriorFadeEndN = 100_000;
+
+  /// <summary>
+  /// Final move choice with the Cold Posterior Backup (BestMoveMode TopQIfSufficientN): among the moves with a minimum share of the most
+  /// visited move's visits, the one with the highest
+  ///   Q + ColdPosteriorBestMoveVisitsWeight * ln(N) + ColdPosteriorBestMovePriorWeight * ln(P) / sqrt(visits of the root)
+  /// is played. If both are 0, the usual choice is made. Small effect, mostly in searches below 1000 nodes.
+  /// </summary>
+  public float ColdPosteriorBestMoveVisitsWeight = 0.01f;
+
+  /// <summary>
+  /// See ColdPosteriorBestMoveVisitsWeight.
+  /// </summary>
+  public float ColdPosteriorBestMovePriorWeight = 1f;
+
+  /// <summary>
+  /// Strength of the Cold Posterior Backup (0 = plain average, 1 = full) in a search whose root has rootN visits.
+  /// </summary>
+  public float ColdPosteriorStrength(int rootN)
+    => !EnableColdPosteriorBackup ? 0
+     : ColdPosteriorFadeStartN <= 0 || rootN <= ColdPosteriorFadeStartN ? 1
+     : rootN >= ColdPosteriorFadeEndN ? 0
+     : (float)(1 - Math.Log((double)rootN / ColdPosteriorFadeStartN) / Math.Log((double)ColdPosteriorFadeEndN / ColdPosteriorFadeStartN));
+
+  #endregion
+
   /// <summary>
   /// If enabled (and TrackLeafValueVolatility is also enabled), the redescent multiplier
   /// (transpositionStopMinSupportRatio) is additionally scaled per node by a factor derived from
@@ -951,6 +1040,22 @@ public record ParamsSearch
       // double-count, so they are mutually exclusive.
       throw new Exception("PostBackupQMode.StaleDrain must not be combined with "
                         + "OffPathBackupNumAdditionalLevelsToPropagate > 0.");
+    }
+
+    if (EnableColdPosteriorBackup)
+    {
+      if (ColdPosteriorShare < 0 || ColdPosteriorShare > 1 || ColdPosteriorTemperature <= 0
+       || ColdPosteriorUncertaintyScale < 0 || ColdPosteriorUncertaintyFloor <= 0
+       || (ColdPosteriorFadeStartN > 0 && ColdPosteriorFadeEndN <= ColdPosteriorFadeStartN))
+      {
+        throw new Exception("Invalid ColdPosterior parameters (share 0 to 1, temperature and floor above 0, scale not negative, fade end above fade start).");
+      }
+
+      if (OffPathBackupNumAdditionalLevelsToPropagate > 0)
+      {
+        // The incremental off-path backup applies differences of plain averages.
+        throw new Exception("EnableColdPosteriorBackup must not be combined with OffPathBackupNumAdditionalLevelsToPropagate > 0.");
+      }
     }
   }
 }

@@ -410,6 +410,34 @@ public class ManagerChooseBestMoveMCGS
       // Only consider moves having number of visits which is some minimum fraction of visits to most visisted move
       int nOfChildWithHighestN = childrenSortedN[0].N;
 
+      float visitsWeight = Manager.ParamsSearch.ColdPosteriorBestMoveVisitsWeight;
+      float priorCoefficient = Manager.ParamsSearch.ColdPosteriorBestMovePriorWeight;
+      if (Manager.ParamsSearch.ColdPosteriorStrength(Node.N) > 0 && (visitsWeight > 0 || priorCoefficient > 0))
+      {
+        // Highest Q with corrections for visits and prior. The weight of the prior falls with the size of the search
+        // (compare the strength of the regularization in "Monte-Carlo tree search as regularized policy optimization", Grill et al. 2020).
+        float priorWeight = priorCoefficient / MathF.Sqrt(Math.Max(1, Node.N));
+        GEdge bestByScore = childrenSortedN[0];
+        double bestScore = double.MinValue;
+        foreach (GEdge candidate in childrenSortedN)
+        {
+          if (candidate.N > (int)(nOfChildWithHighestN * MIN_FRAC_N_REQUIRED_MIN) && EdgeAllowed(candidate))
+          {
+            double score = -candidate.Q + visitsWeight * Math.Log(candidate.N) + priorWeight * Math.Log(Math.Max(1E-4, (float)candidate.P));
+            if (score > bestScore)
+            {
+              bestScore = score;
+              bestByScore = candidate;
+            }
+          }
+        }
+
+        BestMoveInfoMCGS scoreResult = new BestMoveInfoMCGS(BestMoveInfoMCGS.BestMoveReason.SearchResult, position, bestByScore, (float)-edgesSortedQ[0].Q, childrenSortedN[0].N,
+                                    BestNSecond, childrenSortedN[0], edgesSortedQ[0]);
+        return TryOverrideWithMoreIrreversibleMove(position,
+                 TryOverrideWithRootMinimaxBlend(position, scoreResult, edgesSortedQ, childrenSortedN), edgesSortedQ);
+      }
+
       for (int i = 0; i < edgesSortedQ.Length; i++)
       {
         GEdge candidate = edgesSortedQ[i];

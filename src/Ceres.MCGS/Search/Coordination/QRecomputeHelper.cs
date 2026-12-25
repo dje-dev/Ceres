@@ -63,6 +63,7 @@ internal static class QRecomputeHelper
   ///
   /// The recompute mirrors the engine's backup rule:
   ///   - regularized backup active : the TPS tempered posterior (TPSScoreCalc.ComputeVBar).
+  ///   - Cold Posterior Backup     : GNode.ResetQColdPosterior.
   ///   - otherwise                 : pure Q = (sum over children of -edge.Q * edge.N + V) / N.
   /// Edges with N == 0 are skipped (no contribution; also avoids a NaN * 0). The result is
   /// idempotent: recomputing a node whose children are unchanged yields the same Q.
@@ -71,11 +72,13 @@ internal static class QRecomputeHelper
   /// <param name="snapshotOrEmpty">Snapshot of node Q by index, or empty to read child Q live.</param>
   /// <param name="paramsSelect"></param>
   /// <param name="regularizedBackupActive">ParamsSelect.RegularizedBackupActive (hoisted by callers).</param>
+  /// <param name="engine">Engine to which the node belongs (for the Cold Posterior Backup).</param>
   /// <returns>The newly stored Q value.</returns>
   internal static double RecomputeNodeQ(GNode node,
                                         ReadOnlySpan<double> snapshotOrEmpty,
                                         ParamsSelect paramsSelect,
-                                        bool regularizedBackupActive)
+                                        bool regularizedBackupActive,
+                                        MCGSEngine engine)
   {
     bool useSnapshot = !snapshotOrEmpty.IsEmpty;
     int numExpanded = node.NumEdgesExpanded;
@@ -120,6 +123,12 @@ internal static class QRecomputeHelper
       double vBar = TPSScoreCalc.ComputeVBar(node, paramsSelect);
       node.NodeRef.Q = vBar;
       return vBar;
+    }
+    else if (engine.ColdPosteriorStrength > 0)
+    {
+      // As in MCGSStrategyPUCT.BackupToNode, from the now-current child values.
+      node.ResetQColdPosterior(engine.Manager.ParamsSearch, engine.ColdPosteriorStrength, refreshSiblingContribution: false);
+      return node.Q;
     }
     else
     {

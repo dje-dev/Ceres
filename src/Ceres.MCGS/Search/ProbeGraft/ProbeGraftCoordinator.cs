@@ -884,7 +884,7 @@ public sealed class ProbeGraftCoordinator : IDisposable
 
     long t0 = Stopwatch.GetTimestamp();
     ushort rootTopBefore = TopNRootMoveRaw(engine);
-    ProbeStamps.RecomputeResult rr = ProbeStamps.RecomputeUpward(node, engine.SearchRootNode, Manager.ParamsSelect,
+    ProbeStamps.RecomputeResult rr = ProbeStamps.RecomputeUpward(node, engine.SearchRootNode, Manager.ParamsSelect, engine,
                                                                  recomputeQueue, recomputeSeen);
     Stats.NumStampAncestorsMoved += rr.AncestorsMoved;
     if (TopNRootMoveRaw(engine) != rootTopBefore)

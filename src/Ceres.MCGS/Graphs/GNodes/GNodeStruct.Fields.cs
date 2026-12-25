@@ -326,5 +326,11 @@ public unsafe partial struct GNodeStruct
   /// </summary>
   public byte ProbeStampN;
 
+  /// <summary>
+  /// Mean weight per visit of all evaluations at or below this node, scaled by 8192 (0 = not set).
+  /// Used only if ParamsSearch.EnableColdPosteriorBackup, see GNode.ColdPosterior.cs.
+  /// </summary>
+  internal ushort MeanWeightRaw;
+
   #endregion
 }

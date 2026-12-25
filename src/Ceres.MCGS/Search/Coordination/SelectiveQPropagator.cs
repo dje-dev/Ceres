@@ -274,7 +274,7 @@ public sealed class SelectiveQPropagator
 
       // Full live recompute refreshes ALL of parent's child edges (incl. this one) and clears their
       // IsStale; idempotent, so it never double-counts with the incremental/lazy paths.
-      double newQ = QRecomputeHelper.RecomputeNodeQ(parent, ReadOnlySpan<double>.Empty, paramsSelect, regularizedBackupActive);
+      double newQ = QRecomputeHelper.RecomputeNodeQ(parent, ReadOnlySpan<double>.Empty, paramsSelect, regularizedBackupActive, Engine);
 
       // Keep the (display-only) draw probability D fresh alongside Q. Live reads are safe here:
       // this pass runs in the quiescent post-backup region (no concurrent in-place D writes).

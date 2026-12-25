@@ -551,6 +551,10 @@ public class MCGSSelect
           // during BackupToNode - resetting it here from the pure visit-weighted child
           // average would silently overwrite that value every select.
         }
+        else if (Engine.ColdPosteriorStrength > 0)
+        {
+          parentNode.ResetQColdPosterior(paramsSearch, Engine.ColdPosteriorStrength, refreshSibling);
+        }
         else
         {
           parentNode.ResetQUsingSumWChildrenAndSelf(childStats.SumW, refreshSibling);

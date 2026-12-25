@@ -423,6 +423,9 @@ public partial class MCGSIterator : IDisposable
    // The select and backup phases will both adjust their behavior based on this.
    BackupMode = Engine.Backup.BackupModeToUse();
 
+   // The Cold Posterior Backup (off by default) fades out in long searches.
+   Engine.ColdPosteriorStrength = Manager.ParamsSearch.ColdPosteriorStrength(Engine.SearchRootNode.N);
+
     // STEP1 : Descend graph selecting children to build paths.
     long tsPhase = Stopwatch.GetTimestamp();
     Engine.Coordinator.EnterSelect(IteratorID, thisBatchID);

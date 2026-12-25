@@ -176,14 +176,14 @@ public static class ProbeStamps
   /// <summary>
   /// After a stamp on <paramref name="node"/>: marks all of its parent edges stale and recomputes
   /// every ancestor up to the search root (deepest first, each node once) from its now-current
-  /// children, using the engine's own backup rule (QRecomputeHelper: TPS tempered posterior or the
-  /// visit-weighted mean). No NN evaluations. Must be called where no select or backup can run
+  /// children, using the engine's own backup rule (QRecomputeHelper: TPS tempered posterior, Cold
+  /// Posterior Backup or the visit-weighted mean). No NN evaluations. Must be called where no select or backup can run
   /// concurrently: between staged searches, at the legacy single-iterator post-batch pump, or
   /// inside the backup gate (in-flight visits of an evaluating iterator are invisible to the
   /// recompute, which skips edges with N == 0). Hot-path callers pass reusable scratch
   /// collections (cleared here) to avoid two allocations per stamp.
   /// </summary>
-  public static RecomputeResult RecomputeUpward(GNode node, GNode searchRoot, ParamsSelect paramsSelect,
+  public static RecomputeResult RecomputeUpward(GNode node, GNode searchRoot, ParamsSelect paramsSelect, MCGSEngine engine,
                                                 PriorityQueue<GNode, int> queueScratch = null,
                                                 HashSet<int> seenScratch = null)
   {
@@ -222,7 +222,7 @@ public static class ProbeStamps
       if (QRecomputeHelper.IsEligibleForRecompute(cur))
       {
         double before = cur.Q;
-        double after = QRecomputeHelper.RecomputeNodeQ(cur, ReadOnlySpan<double>.Empty, paramsSelect, regularized);
+        double after = QRecomputeHelper.RecomputeNodeQ(cur, ReadOnlySpan<double>.Empty, paramsSelect, regularized, engine);
         recomputed++;
         if (Math.Abs(after - before) > MOVED_THRESHOLD)
         {
