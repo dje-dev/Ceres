@@ -164,6 +164,7 @@ namespace Ceres.Chess.NNEvaluators
       if (def.Options != null)
       {
         evaluator.Options = def.Options;
+        (evaluator as NNEvaluatorTensorRT)?.UpdateActionTemperature();
       }
 
       if (shortID != null)

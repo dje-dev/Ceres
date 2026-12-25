@@ -167,6 +167,9 @@ public class NNEvaluatorTensorRT : NNEvaluator
   private int actionSizePerPos;
   private readonly bool hasAction;
 
+  // Temperature of the action head if the options do not specify one (see UpdateActionTemperature).
+  private float automaticActionTemperature = 1.0f;
+
   private readonly int inputElementsPerPosition;
   private readonly int outputElementsPerPosition;
 
@@ -852,7 +855,7 @@ public class NNEvaluatorTensorRT : NNEvaluator
     bool policy2BlendLogits = Options?.Policy2BlendLogits ?? true;
     float policy1Temperature = Options?.Policy1Temperature ?? 1.0f;
     float policy2Temperature = Options?.Policy2Temperature ?? 1.0f;
-    float actionTemperature = Options?.ActionTemperature ?? 1.0f;
+    float actionTemperature = Options?.ActionTemperature > 0 ? Options.ActionTemperature : 1.0f; // no automatic choice here, only the search needs it
 
     // Capture buffer size for thread-local allocation in handler
     int requiredBufferSize = outputFloatBufferSize;
@@ -1867,7 +1870,7 @@ public class NNEvaluatorTensorRT : NNEvaluator
     bool policy2BlendLogits = Options?.Policy2BlendLogits ?? true;
     float policy1Temperature = Options?.Policy1Temperature ?? 1.0f;
     float policy2Temperature = Options?.Policy2Temperature ?? 1.0f;
-    float actionTemperature = Options?.ActionTemperature ?? 1.0f;
+    float actionTemperature = EffectiveActionTemperature;
     CompressedActionVector[] actions = hasAction ? actionsBuffer : Array.Empty<CompressedActionVector>();
 
     // Ensure thread-local buffer is allocated (each GPU thread gets its own buffer)
@@ -2133,6 +2136,26 @@ public class NNEvaluatorTensorRT : NNEvaluator
     const float EPS = 1e-9f;
     return ExtractAndScaleWDL(MathF.Log(MathF.Max(vW, EPS)), MathF.Log(MathF.Max(vD, EPS)), MathF.Log(MathF.Max(vL, EPS)),
                               temperature, temperatureScaling, uncertaintyV, wdlIsLogistic: true);
+  }
+
+
+  /// <summary>
+  /// Temperature applied to the action head when evaluating positions for the search.
+  /// </summary>
+  public float EffectiveActionTemperature => Options?.ActionTemperature > 0 ? Options.ActionTemperature : automaticActionTemperature;
+
+
+  /// <summary>
+  /// Chooses the temperature of the action head, unless one was specified in the options.
+  /// To be called when the evaluator is ready for use and whenever its options (thus the scale of the value) have changed.
+  /// </summary>
+  public void UpdateActionTemperature()
+  {
+    automaticActionTemperature = 1.0f;
+    if (hasAction && NetType == ONNXNetExecutor.NetTypeEnum.TPG && !(Options?.ActionTemperature > 0))
+    {
+      automaticActionTemperature = ActionTemperatureCalibrator.TemperatureFor(this, ONNXFileName);
+    }
   }
 
 
@@ -2694,6 +2717,8 @@ public class NNEvaluatorTensorRT : NNEvaluator
       trtNativeEngine.ConverterToFlat = (opts, o, history, squaresBytes, squares, legalMoveIndices)
         => TPGConvertersToFlat.ConvertToFlatTPG(opts, o, history, squaresBytes, squares, legalMoveIndices);
     }
+
+    trtNativeEngine.UpdateActionTemperature();
 
     return trtNativeEngine;
   }

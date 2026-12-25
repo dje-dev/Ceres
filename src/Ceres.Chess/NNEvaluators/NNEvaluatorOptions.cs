@@ -177,9 +177,11 @@ namespace Ceres.Chess.NNEvaluators
     public virtual bool Policy2BlendLogits { get; init; } = true;
 
     /// <summary>
-    /// Temperature applied to action selection probabilities.
+    /// Temperature applied to the action head (option ACTTEMP).
+    /// If zero (the default) the evaluator chooses the temperature which brings the action head to the scale
+    /// of the value used by the search (see ActionTemperatureCalibrator).
     /// </summary>
-    public virtual float ActionTemperature { get; init; } = 1.0f;
+    public virtual float ActionTemperature { get; init; } = 0f;
 
 
     /// <summary>
