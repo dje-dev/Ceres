@@ -91,9 +91,9 @@ public static class OptimalBatchSizeCalculator
       case <= 4:
         return 1;
       case <= 7:
-        return 2;
+        return Math.Min(2, maxBatchSize);
       case <= 13:
-        return 3;
+        return Math.Min(3, maxBatchSize);
     }
 
 

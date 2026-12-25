@@ -37,7 +37,7 @@ namespace Ceres.Chess.NNEvaluators
   ///       which is more efficient and avoids the possibility of buffer overflow 
   ///       and obviates the reduced maximum batch size set AdjustForPooled.
   /// </summary>
-  public class NNEvaluatorPooled : NNEvaluatorCompound
+  public partial class NNEvaluatorPooled : NNEvaluatorCompound
   {
     /// <summary>
     /// Threshold number of nodes at which level (or above) the batch will be dispatched.
@@ -130,10 +130,15 @@ namespace Ceres.Chess.NNEvaluators
     public NNEvaluatorPooled(NNEvaluator[] evaluators, 
                              int batchSizeThreshold = DEFAULT_BATCH_THRESHOLD, 
                              float batchDelayMilliseconds = DEFAULT_DELAY_MS, 
-                             bool retrieveSupplementalResults = false) : base(evaluators)
+                             bool retrieveSupplementalResults = false,
+                             DispatchModeType? dispatchMode = null,
+                             int? fullBatchSize = null,
+                             int[] deviceIndices = null) : base(evaluators)
     {
+      DispatchMode = dispatchMode ?? DefaultDispatchMode;
+      FullBatchSize = Math.Min(fullBatchSize ?? DefaultFullBatchSize, MaxBatchSize);
       int MAX_BATCH_SIZE_THRESHOLD = MaxBatchSize / 2;
-      if (batchSizeThreshold > MAX_BATCH_SIZE_THRESHOLD)
+      if (DispatchMode == DispatchModeType.Timed && batchSizeThreshold > MAX_BATCH_SIZE_THRESHOLD)
       {
         // Don't allow the batch size threshold to be too close to
         // the absolute batch size threshold to avoid overflow in the final pooling.
@@ -160,6 +165,12 @@ namespace Ceres.Chess.NNEvaluators
       pendingPooledBatches = new BlockingCollection<NNEvaluatorPoolBatch>();
       cancelSource = new CancellationTokenSource();
       cancelToken = cancelSource.Token;
+
+      if (DispatchMode != DispatchModeType.Timed)
+      {
+        StartQueuedMode(deviceIndices);
+        return;
+      }
 
       // Create and launch task for each evaluator.
       int index = 0;
@@ -202,6 +213,25 @@ namespace Ceres.Chess.NNEvaluators
     /// </summary>
     public override int MaxBatchSize => MinBatchSizeAmongAllEvaluators;
 
+
+    readonly object warmupLockObj = new();
+    bool haveWarmedUp;
+
+    /// <summary>
+    /// Prepares the underlying evaluators, but only once. Typically each of possibly hundreds of engines
+    /// sharing this evaluator requests a warmup, and would otherwise repeat the benchmark of every evaluator.
+    /// </summary>
+    public override void Warmup()
+    {
+      lock (warmupLockObj)
+      {
+        if (!haveWarmedUp)
+        {
+          base.Warmup();
+          haveWarmedUp = true;
+        }
+      }
+    }
 
 
     /// <summary>
@@ -281,6 +311,7 @@ namespace Ceres.Chess.NNEvaluators
         // (Calling base.Shutdown() here would recurse back into DoShutdown -> stack overflow.)
         haveCancelled = true;
         cancelSource?.Cancel();
+        ShutdownQueuedMode();
         base.DoShutdown();
       }
     }
@@ -299,6 +330,10 @@ namespace Ceres.Chess.NNEvaluators
       if (retrieveSupplementalResults != RetrieveSupplementalResults) 
         throw new Exception("Internal error: Requested unexpected retrieveSupplementalResults");
 
+      if (DispatchMode != DispatchModeType.Timed)
+      {
+        return EvaluateQueued(positions);
+      }
 
       // Launch if the current batch already exceeds threshold number of positions
       // to avoid overflow and also because there is little benefit to accumulate more.
