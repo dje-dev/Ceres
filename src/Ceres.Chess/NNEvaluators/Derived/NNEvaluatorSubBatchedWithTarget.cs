@@ -105,6 +105,7 @@ namespace Ceres.Chess.NNEvaluators
     public override bool HasPolicySecondary => Evaluator.HasPolicySecondary;
 
     public override bool HasAction => Evaluator.HasAction;
+    public override bool SupportsActionTemperature => Evaluator.SupportsActionTemperature;
     public override bool HasState => Evaluator.HasState;
 
     public override int MaxBatchSize => int.MaxValue;

@@ -58,6 +58,11 @@ namespace Ceres.Chess.NNEvaluators
 
     public override bool HasAction => BaseEvaluator.HasAction;
 
+    /// <summary>
+    /// The value is rescaled here, after the base evaluator has brought the action head to its original scale.
+    /// </summary>
+    public override bool SupportsActionTemperature => false;
+
     public override bool HasUncertaintyV => BaseEvaluator.HasUncertaintyV;
 
     public override bool HasUncertaintyP => BaseEvaluator.HasUncertaintyP;

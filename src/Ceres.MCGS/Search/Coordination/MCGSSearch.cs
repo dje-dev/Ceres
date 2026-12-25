@@ -402,6 +402,15 @@ As a workaround, EvaluatorSygyzy will just return as if no hit.
         throw new Exception("FPUType.ActionHead requires a neural network with an action head output.");
       }
 
+      if ((Manager.ParamsSelect.FPUMode == ParamsSelect.FPUType.ActionHead
+        || Manager.ParamsSelect.FPUModeAtRoot == ParamsSelect.FPUType.ActionHead)
+       && !Manager.NNEvaluator0.SupportsActionTemperature
+       && Manager.NNEvaluator0.Options.ActionTemperature != 1)
+      {
+        throw new Exception($"FPUType.ActionHead requires action values on the scale of the value, which {Manager.NNEvaluator0.GetType().Name} "
+                          + "does not support. Specify ACTTEMP=1 to use the output of the action head as it is.");
+      }
+
       // Right-size the transposition dictionaries to the realistic expected number of distinct
       // positions for this search budget, instead of the worst-case node-buffer reservation (maxNodes).
       int dictionarySizeHint = EstimateInitialDictionaryCapacity(searchLimitToUse, Manager.ParamsSearch, 1 + (int)Manager.NNEvaluator0.EstNPSBatch);

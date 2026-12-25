@@ -242,6 +242,7 @@ namespace Ceres.Chess.NNEvaluators.Remote
     public override bool IsWDL => cachedIsWDL;
     public override bool HasM => cachedHasM;
     public override bool HasAction => cachedHasAction;
+    public override bool SupportsActionTemperature => true; // applied by the evaluator on the remote host, which has the same options
     public override bool HasUncertaintyV => cachedHasUncertaintyV;
     public override bool HasUncertaintyP => cachedHasUncertaintyP;
     public override bool HasValueSecondary => cachedHasValueSecondary;

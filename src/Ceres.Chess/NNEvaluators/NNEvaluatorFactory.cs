@@ -164,7 +164,7 @@ namespace Ceres.Chess.NNEvaluators
       if (def.Options != null)
       {
         evaluator.Options = def.Options;
-        (evaluator as NNEvaluatorTensorRT)?.UpdateActionTemperature();
+        evaluator.UpdateActionTemperature();
       }
 
       if (shortID != null)
@@ -439,6 +439,8 @@ namespace Ceres.Chess.NNEvaluators
             onnxEngine.ConverterToFlatFromTPG = (options, o, f1) => TPGConvertersToFlat.ConvertToFlatTPGFromTPG(options, o, f1.Span);
             onnxEngine.ConverterToFlat = (options, o, history, squaresBytes, squares, legalMoveIndices)
               => TPGConvertersToFlat.ConvertToFlatTPG(options, o, history, squaresBytes, squares, legalMoveIndices);
+
+            onnxEngine.UpdateActionTemperature();
 
             return onnxEngine;
           }

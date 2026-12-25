@@ -17,7 +17,9 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using Ceres.Chess.EncodedPositions;
 using Ceres.Chess.EncodedPositions.Basic;
+using Ceres.Chess.LC0.Batches;
 using Ceres.Chess.MoveGen;
 using Ceres.Chess.MoveGen.Converters;
 using Ceres.Chess.NetEvaluation.Batch;
@@ -58,26 +60,30 @@ public static class ActionTemperatureCalibrator
   /// Temperatures already determined in this process. Tournaments create many evaluators for the same net.
   /// The options are part of the key because they determine the scale of the value.
   /// </summary>
-  static readonly Dictionary<(string, DateTime, NNEvaluatorOptions), float> temperatures = new();
+  static readonly Dictionary<(Type, string, DateTime, NNEvaluatorOptions), float> temperatures = new();
 
 
   /// <summary>
   /// Returns the best temperature for the action head of an evaluator (which currently must apply temperature 1).
   /// </summary>
   /// <param name="evaluator"></param>
-  /// <param name="netFileName"></param>
+  /// <param name="netFileName">file with the net, or null if not known</param>
   /// <returns></returns>
   public static float TemperatureFor(NNEvaluator evaluator, string netFileName)
   {
     lock (temperatures)
     {
-      (string, DateTime, NNEvaluatorOptions) key = (netFileName, File.GetLastWriteTimeUtc(netFileName), evaluator.Options);
-      if (!temperatures.TryGetValue(key, out float temperature))
+      bool isKnownFile = File.Exists(netFileName);
+      (Type, string, DateTime, NNEvaluatorOptions) key = (evaluator.GetType(), netFileName, isKnownFile ? File.GetLastWriteTimeUtc(netFileName) : default, evaluator.Options);
+      if (!isKnownFile || !temperatures.TryGetValue(key, out float temperature))
       {
         List<Sample> samples = CollectSamples(evaluator);
         temperature = samples.Count == 0 ? 1.0f : (float)Math.Round(BestTemperature(samples), 2);
-        temperatures[key] = temperature;
         Console.WriteLine($"Action head temperature {temperature:F2} for {Path.GetFileName(netFileName)} (automatic, option ACTTEMP overrides)");
+        if (isKnownFile)
+        {
+          temperatures[key] = temperature;
+        }
       }
 
       return temperature;
@@ -91,42 +97,89 @@ public static class ActionTemperatureCalibrator
   static List<Sample> CollectSamples(NNEvaluator evaluator)
   {
     PositionWithHistory[] positions = CalibrationFENs.Select(fen => PositionWithHistory.FromPosition(Position.FromFEN(fen + " 0 1"))).ToArray();
-    NNEvaluatorResult[] results = EvaluateAll(evaluator, positions);
+
+    // Some nets use the time since the last move on each square. Assume the value used by the search if it is not known.
+    const byte PliesSinceLastMoveUnknown = 30;
+    byte[] plies = new byte[64];
+    Array.Fill(plies, PliesSinceLastMoveUnknown);
 
     List<PositionWithHistory> positionsAfterMove = new();
+    List<byte[]> pliesAfterMove = new();
     List<Sample> samples = new();
     MGMoveList replies = new();
-    for (int i = 0; i < positions.Length; i++)
+    Evaluate(evaluator, positions, positionIndex => plies, (positionIndex, results, resultIndex) =>
     {
-      foreach ((EncodedMove move, float probability) in results[i].Policy.ProbabilitySummary().OrderByDescending(m => m.Probability).Take(MaxMovesPerPosition))
+      (Memory<CompressedPolicyVector> policies, int policyIndex) = results.GetPolicy(resultIndex);
+      (Memory<CompressedActionVector> actions, int actionIndex) = results.GetAction(resultIndex);
+
+      // Moves are sorted by policy, the most likely ones first, and the action values have the same order.
+      int moveIndex = 0;
+      foreach ((EncodedMove move, float probability) in policies.Span[policyIndex].ProbabilitySummary().Take(MaxMovesPerPosition))
       {
-        PositionWithHistory positionAfterMove = new(positions[i]);
-        positionAfterMove.AppendMove(ConverterMGMoveEncodedMove.EncodedMoveToMGChessMove(move, positions[i].FinalPosMG));
+        MGMove moveMG = ConverterMGMoveEncodedMove.EncodedMoveToMGChessMove(move, positions[positionIndex].FinalPosMG);
+        PositionWithHistory positionAfterMove = new(positions[positionIndex]);
+        positionAfterMove.AppendMove(moveMG);
 
         // The net is never asked about positions in which the game is over.
         MGMoveGen.GenerateMoves(positionAfterMove.FinalPosMG, replies);
-        (float w, float d, float l) = results[i].ActionWDLForMove(move);
-        if (replies.NumMovesUsed > 0 && !float.IsNaN(w + d + l))
+        CompressedActionVector actionValues = actions.Span[actionIndex];
+        double w = (double)actionValues[moveIndex].W;
+        double l = (double)actionValues[moveIndex].L;
+        if (replies.NumMovesUsed > 0 && !double.IsNaN(w + l))
         {
           positionsAfterMove.Add(positionAfterMove);
-          samples.Add(new Sample(probability, w, d, l, 0));
+          pliesAfterMove.Add(new byte[64]);
+          PlySinceLastMoveArray.ApplyMove(plies, pliesAfterMove[^1], moveMG);
+          samples.Add(new Sample(probability, w, 1 - w - l, l, 0));
         }
+
+        moveIndex++;
       }
-    }
+    });
 
     // Both the action head and the value after the move are from the perspective of the player to move after the move.
-    NNEvaluatorResult[] resultsAfterMove = EvaluateAll(evaluator, positionsAfterMove);
-    for (int i = 0; i < samples.Count; i++)
-    {
-      samples[i] = samples[i] with { Value = resultsAfterMove[i].V };
-    }
+    Evaluate(evaluator, positionsAfterMove, positionIndex => pliesAfterMove[positionIndex], (positionIndex, results, resultIndex)
+      => samples[positionIndex] = samples[positionIndex] with { Value = (float)results.GetWinP(resultIndex) - (float)results.GetLossP(resultIndex) });
 
     return samples;
   }
 
 
-  static NNEvaluatorResult[] EvaluateAll(NNEvaluator evaluator, IEnumerable<PositionWithHistory> positions)
-    => positions.Chunk(Math.Min(MaxBatchSize, evaluator.MaxBatchSize)).SelectMany(chunk => evaluator.Evaluate(chunk)).ToArray();
+  /// <summary>
+  /// Evaluates positions and calls an action with the index of each position, the batch with its result and the index therein.
+  /// The buffers of the evaluator are used, because this happens within calls to EvaluateIntoBuffers.
+  /// </summary>
+  static void Evaluate(NNEvaluator evaluator, IReadOnlyList<PositionWithHistory> positions, Func<int, byte[]> pliesSinceLastMove,
+                       Action<int, IPositionEvaluationBatch, int> processResult)
+  {
+    // Evaluators use zeros if the state of the prior position is not available.
+    // The time since the last move is always provided, because evaluators which need it do not all request it.
+    NNEvaluator.InputTypes inputs = (evaluator.InputsRequired & ~NNEvaluator.InputTypes.State) | NNEvaluator.InputTypes.LastMovePlies;
+
+    int batchSize = Math.Min(MaxBatchSize, evaluator.MaxBatchSize);
+    for (int start = 0; start < positions.Count; start += batchSize)
+    {
+      int count = Math.Min(batchSize, positions.Count - start);
+      EncodedPositionBatchBuilder builder = new(count, inputs);
+      for (int i = 0; i < count; i++)
+      {
+        builder.Add(positions[start + i], lastMovePlies: pliesSinceLastMove(start + i));
+      }
+
+      IPositionEvaluationBatch results = evaluator.EvaluateIntoBuffers(builder.GetBatch());
+      try
+      {
+        for (int i = 0; i < count; i++)
+        {
+          processResult(start + i, results, i);
+        }
+      }
+      finally
+      {
+        evaluator.BuffersLock?.Release();
+      }
+    }
+  }
 
 
   /// <summary>

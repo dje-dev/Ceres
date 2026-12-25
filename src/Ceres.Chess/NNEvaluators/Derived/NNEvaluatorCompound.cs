@@ -78,6 +78,8 @@ namespace Ceres.Chess.NNEvaluators
     /// </summary>
     public override bool HasAction => hasAction;
 
+    public override bool SupportsActionTemperature => Evaluators.All(e => e.SupportsActionTemperature);
+
     /// <summary>
     /// Optional contextual information to be potentially used 
     /// as supplemental input for the evaluation of children.

@@ -848,6 +848,7 @@ namespace Ceres.Chess.NetEvaluation.Batch
     /// <param name="activations"></param>
     /// <param name="probType"></param>
     /// <param name="stats"></param>
+    /// <param name="actionTemperature">temperature applied to the logits of the action head</param>
     public PositionEvaluationBatch(bool isWDL, bool hasM, bool hasUncertaintyV, bool hasUnertaintyP, bool hasAction,
                                    bool hasValueSecondary, bool hasState, int numPos,
                                    Span<FP16> valueEvals, Span<FP16> valueEvals2,
@@ -868,7 +869,8 @@ namespace Ceres.Chess.NetEvaluation.Batch
                                    TimingStats stats,
                                    Memory<FP16[][]> rawNetworkOutputs = default,
                                    string[] rawNetworkOutputNames = null,
-                                   bool useArrayPoolForPolicyBuffer = false)
+                                   bool useArrayPoolForPolicyBuffer = false,
+                                   float actionTemperature = 1.0f)
    : this(isWDL, hasM, hasUncertaintyV, hasUnertaintyP, hasAction, hasValueSecondary, hasState, numPos, valueEvals, valueEvals2,
           m, uncertaintyV, uncertaintyP, extraStats0, extraStats1, states.ToArray(), activations,
           fractionValueFromValue2,
@@ -879,7 +881,7 @@ namespace Ceres.Chess.NetEvaluation.Batch
       CompressedPolicyVector[] policiesArray;
       CompressedPolicyVector[] policies2Array;
       (policiesArray, Actions, policies2Array) = ExtractPoliciesBufferFlat(numPos, policyProbs, policy2Probs, uncertaintyP,
-                                                      hasAction, actionLogits,
+                                                      hasAction, actionLogits, actionTemperature,
                                                       policyTemperature, policyUncertaintyScalingFactor,
                                                       fractionPolicyHead2, policy2BlendLogits,
                                                       policy1Temperature, policy2Temperature,
@@ -1132,6 +1134,7 @@ namespace Ceres.Chess.NetEvaluation.Batch
                                 ReadOnlyMemory<FP16> policyUncertainties,
                                 bool hasActions,
                                 ReadOnlyMemory<Float16> actionLogits,
+                                float actionTemperature,
                                 float policyTemperature,
                                 float policyUncertaintyScalingFactor,
                                 float fractionPolicyHead2,
@@ -1235,8 +1238,8 @@ namespace Ceres.Chess.NetEvaluation.Batch
             legalMoveIndices[im] = moveIndex;
             legalMovePolicies[im] = (float)policyProbsSpanAsHalf[moveIndex];
 
-            // Extract action WDL (if any)
-            if (hasActions)
+            // Extract action WDL (if any). Moves beyond the capacity of the vector are omitted, as for the policy.
+            if (hasActions && im < CompressedPolicyVector.NUM_MOVE_SLOTS)
             {
               int baseActionIndex = 3 * moveIndex;
               float a0 = (float)actionLogitsSpanAsHalf[baseActionIndex + 0];
@@ -1244,9 +1247,9 @@ namespace Ceres.Chess.NetEvaluation.Batch
               float a2 = (float)actionLogitsSpanAsHalf[baseActionIndex + 2];
               float actionLogitMax = Math.Max(Math.Max(a0, a1), a2);
 
-              double v1 = Math.Exp(a0 - actionLogitMax);
-              double v2 = Math.Exp(a1 - actionLogitMax);
-              double v3 = Math.Exp(a2 - actionLogitMax);
+              double v1 = Math.Exp((a0 - actionLogitMax) / actionTemperature);
+              double v2 = Math.Exp((a1 - actionLogitMax) / actionTemperature);
+              double v3 = Math.Exp((a2 - actionLogitMax) / actionTemperature);
               double actionTotalProbs = v1 + v2 + v3;
               Debug.Assert(!double.IsNaN(actionTotalProbs));
 

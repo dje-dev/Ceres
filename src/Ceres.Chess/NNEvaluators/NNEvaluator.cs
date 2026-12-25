@@ -285,6 +285,25 @@ namespace Ceres.Chess.NNEvaluators
     public virtual bool SupportsAdvancedPolicyFeatures => false;
 
     /// <summary>
+    /// If the evaluator itself converts the output of an action head to probabilities
+    /// and in doing so applies EffectiveActionTemperature.
+    /// </summary>
+    protected virtual bool AppliesActionTemperature => false;
+
+    /// <summary>
+    /// If the action values returned (if any) have been subject to the temperature specified in the options
+    /// or, if none is specified, to the one which brings them to the scale of the value.
+    /// Evaluators which obtain their results from other evaluators should return the answer of these.
+    /// Evaluators that don't support this should leave this as false.
+    /// </summary>
+    public virtual bool SupportsActionTemperature => AppliesActionTemperature;
+
+    /// <summary>
+    /// Name of the file with the net (if any), used to recognize evaluators which have the same net.
+    /// </summary>
+    protected virtual string NetFileName => null;
+
+    /// <summary>
     /// Optional contextual information to be potentially used 
     /// as supplemental input for the evaluation of children.
     /// </summary>
@@ -422,6 +441,67 @@ namespace Ceres.Chess.NNEvaluators
     public object DeviceExclusiveExecutionLock { get; set; }
 
 
+    #region Action temperature
+
+    // Automatically chosen temperature, and the options for which it was chosen (these determine the scale of the value).
+    private float automaticActionTemperature = 1.0f;
+    private NNEvaluatorOptions automaticActionTemperatureOptions;
+
+    private bool isChoosingActionTemperature;
+    private readonly object actionTemperatureLock = new();
+
+    /// <summary>
+    /// Temperature to be applied to the action head: the one specified in the options (ACTTEMP),
+    /// otherwise the one which brings the action head to the scale of the value.
+    /// </summary>
+    public float EffectiveActionTemperature => Options.ActionTemperature > 0 ? Options.ActionTemperature : automaticActionTemperature;
+
+
+    /// <summary>
+    /// Chooses the temperature of the action head (see ActionTemperatureCalibrator),
+    /// unless it is specified in the options or was already chosen for the current options.
+    ///
+    /// This happens before every evaluation, therefore also after the options have been replaced.
+    /// Whoever creates an evaluator should nevertheless call this method as soon as the evaluator is ready for use,
+    /// otherwise the time needed would become part of the first search.
+    /// </summary>
+    public void UpdateActionTemperature()
+    {
+      if (ReferenceEquals(Volatile.Read(ref automaticActionTemperatureOptions), options))
+      {
+        return;
+      }
+
+      lock (actionTemperatureLock)
+      {
+        // This method is called recursively by the evaluations below, which must use temperature 1.
+        if (isChoosingActionTemperature || ReferenceEquals(automaticActionTemperatureOptions, options))
+        {
+          return;
+        }
+
+        isChoosingActionTemperature = true;
+        try
+        {
+          NNEvaluatorOptions currentOptions = options;
+          automaticActionTemperature = 1.0f;
+          if (HasAction && AppliesActionTemperature && !(currentOptions.ActionTemperature > 0))
+          {
+            automaticActionTemperature = ActionTemperatureCalibrator.TemperatureFor(this, NetFileName);
+          }
+
+          Volatile.Write(ref automaticActionTemperatureOptions, currentOptions);
+        }
+        finally
+        {
+          isChoosingActionTemperature = false;
+        }
+      }
+    }
+
+    #endregion
+
+
     /// <summary>
     /// Evaluates positions into internal buffers. 
     /// 
@@ -440,6 +520,16 @@ namespace Ceres.Chess.NNEvaluators
       {
         Helpers.PolicyHeadProcessingHelper.ThrowIfAdvancedPolicyFeaturesRequested(Options, GetType().Name);
       }
+
+      // Likewise a temperature for the action head must not be ignored silently.
+      if (HasAction && Options.ActionTemperature > 0 && Options.ActionTemperature != 1 && !SupportsActionTemperature)
+      {
+        throw new NotSupportedException($"{GetType().Name} does not support a temperature for the action head (ACTTEMP={Options.ActionTemperature}). "
+                                      + "Use NNEvaluatorTensorRT or NNEvaluatorONNX instead.");
+      }
+
+      // Must precede use of the buffers, because this possibly evaluates other positions.
+      UpdateActionTemperature();
 
       PrepareBatchInputs(positions);
 

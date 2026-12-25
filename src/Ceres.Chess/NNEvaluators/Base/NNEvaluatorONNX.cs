@@ -141,6 +141,10 @@ public class NNEvaluatorONNX : NNEvaluator
   /// </summary>
   public override bool SupportsAdvancedPolicyFeatures => true;
 
+  protected override bool AppliesActionTemperature => true;
+
+  protected override string NetFileName => ONNXFileName;
+
   /// <summary>
   /// If an input with the name "squares_byte" exists
   /// indicating the network can accept TPG style data in pure byte format.
@@ -744,7 +748,8 @@ public class NNEvaluatorONNX : NNEvaluator
                                        Options.PolicyTemperature, Options.PolicyUncertaintyTemperatureScalingFactor,
                                        Options.FractionPolicyHead2, Options.Policy2BlendLogits,
                                        Options.Policy1Temperature, Options.Policy2Temperature,
-                                       stats, rawNetworkOutputs, RawNetworkOutputNames, useRentedPolicyBuffer);
+                                       stats, rawNetworkOutputs, RawNetworkOutputNames, useRentedPolicyBuffer,
+                                       EffectiveActionTemperature);
 
     //#if NOT
     // ** Experimental test code, triggered by having FractionValueFromValue2 >  1
