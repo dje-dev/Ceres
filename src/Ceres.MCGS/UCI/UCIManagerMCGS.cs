@@ -359,6 +359,7 @@ public partial class UCIManagerMCGS
       parms.MoveFutilityPruningAggressiveness = futilityPruningDisabled ? 0 : parms.MoveFutilityPruningAggressiveness;
       parms.MaxMemoryBytes = ramLimitMb == 0 ? parms.MaxMemoryBytes : (long)(ramLimitMb * (1024 * 1024));
       parms.ValueTemperature = valueTemperature;
+      parms.EnableColdPosteriorBackup = enableColdPosteriorBackup;
       SearchModifier?.Invoke(parms);
       return parms;
     }

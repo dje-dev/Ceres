@@ -178,6 +178,11 @@ public partial class UCIManagerMCGS
   bool enableActionHead = false;
 
   /// <summary>
+  /// ParamsSearch.EnableColdPosteriorBackup
+  /// </summary>
+  bool enableColdPosteriorBackup = new ParamsSearch().EnableColdPosteriorBackup;
+
+  /// <summary>
   /// Set of batch sizes for which CUDA graphs are created.
   /// </summary>
   int[] cudaGraphSizes = [16, 32, 48, 64, 80];
@@ -392,6 +397,10 @@ public partial class UCIManagerMCGS
 
       case "enableactionhead":
         SetBool(value, ref enableActionHead);
+        break;
+
+      case "enablecoldposteriorbackup":
+        SetBool(value, ref enableColdPosteriorBackup);
         break;
 
       case "enableminilog":
@@ -659,6 +668,7 @@ option name ValueTemperature type string default {new ParamsSearch().ValueTemper
 option name FPU type string default {new ParamsSelect().FPUValue}
 option name FPUAtRoot type string default {new ParamsSelect().FPUValueAtRoot}
 option name EnableActionHead type check default false
+option name EnableColdPosteriorBackup type check default {(new ParamsSearch().EnableColdPosteriorBackup ? "true" : "false")}
 option name EnableMiniLog type check default true
 option name SearchLimitMultiplier type string default 1.00
 option name MaxTreeVisits type string default
