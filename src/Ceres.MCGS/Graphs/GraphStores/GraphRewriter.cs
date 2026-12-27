@@ -78,7 +78,7 @@ namespace Ceres.MCGS.Graphs.GraphStores;
 ///        Q values may not yet reflect their own sibling blending [SMALL]
 ///     5. Edge N discretization - proportional scaling with min-1 clamping introduces
 ///        rounding artifacts; NDrawByRepetition scaling can shift draw fractions;
-///        RPO-regularized Q is replaced by pure MCTS Q until search resumes [SMALL]
+///        Cold Posterior Backup Q is replaced by pure MCTS Q until search resumes [SMALL]
 ///     6. Rewrite latency - synchronous operation blocks all search threads;
 ///        early-exit mechanisms (probe, sampling, BFS retention check) are critical
 ///        for avoiding wasted time on unproductive rewrites [VARIABLE]

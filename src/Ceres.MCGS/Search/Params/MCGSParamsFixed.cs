@@ -177,13 +177,6 @@ public static class MCGSParamsFixed
 
   public const bool VALIDATE_GRAPH_EACH_BATCH = false;
 
-  /// <summary>
-  /// If true, TPS (Tempered Posterior Search) major operations emit console
-  /// traces: activation banner and backup V recomputation (with vanilla
-  /// visit-weighted-Q comparison when the deviation is large).
-  /// </summary>
-  public const bool DEBUG_TPS = false;
-
   public const int LOGGING_EXCLUDE_ITERATOR_NUM = -1;
 
   public const int MIN_N_START_OVERLAP = 1500;
@@ -262,10 +255,6 @@ public static class MCGSParamsFixed
   /// </summary>
   public const int REDESCENT_STOCHASTIC_FORCE_BELOW_PARENT_N = 5;
 
-
-  // In tests, perhaps especially as N gets larger (e.g. 10000+), numbers less than 0.7 are better (e.g. 0.6 or 0.5)
-  public const float RPO_VISIT_COUNT_SHRINK_POWER = 0.6f;//  e.g. 0.5, smaller powers lead to less severe pull toward prior policy
-  public const bool RPO_USE_WEIGHTING = false;  // N.B. not yet fully implemented, e.g. in the RPO optimization algorithm
 
   public const bool VERBOSE_OUTPUT = false;
 

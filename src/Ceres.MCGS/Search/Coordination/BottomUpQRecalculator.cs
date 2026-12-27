@@ -55,8 +55,7 @@ namespace Ceres.MCGS.Search.Coordination;
 /// snapshot child Q, then Q is recomputed using exactly the backup rule the engine applies,
 /// so the recomputed values remain self-consistent with subsequent search:
 ///   - standard mode : pure Q = (sum over children of -edge.Q * edge.N + V) / N
-///   - TPS backup    : the tempered posterior (TPSScoreCalc.ComputeVBar), which is the
-///                     rule used whenever ParamsSelect.TPSBackupActive is true.
+///   - Cold Posterior Backup (if active) : GNode.ResetQColdPosterior.
 ///
 /// The magnitude of the change (delta) applied to each node's Q is tracked, and once per
 /// (approximately) 60 second interval a single yellow summary line is written to the Console.
@@ -185,7 +184,6 @@ public sealed class BottomUpQRecalculator
   {
     Graph graph = Engine.Graph;
     ParamsSelect paramsSelect = Engine.Manager.ParamsSelect;
-    bool regularizedBackupActive = paramsSelect.RegularizedBackupActive;
     int numTotalNodes = graph.NodesStore.NumTotalNodes;
 
     // Ensure snapshot buffer capacity (grown geometrically; never shrunk). Safe without
@@ -236,7 +234,7 @@ public sealed class BottomUpQRecalculator
           }
 
           double oldQ = node.Q;
-          double newQ = QRecomputeHelper.RecomputeNodeQ(node, snapshot, paramsSelect, regularizedBackupActive, Engine);
+          double newQ = QRecomputeHelper.RecomputeNodeQ(node, snapshot, paramsSelect, Engine);
 
           // Recompute the (display-only) draw probability D from the D snapshot, in tandem with Q.
           // Delta stats below track Q only; D is maintained for free off the same sweep.

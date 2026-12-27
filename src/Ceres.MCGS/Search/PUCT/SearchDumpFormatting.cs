@@ -23,12 +23,8 @@ using Ceres.Base.Misc;
 namespace Ceres.MCGS.Search.PUCT;
 
 /// <summary>
-/// Shared console-dump formatting helpers used by both the FPU/RPO select-phase dump
-/// (FPUDumpDiagnostics, this namespace) and the TPS backup dump
-/// (Ceres.MCGS.Search.TPS.TPSDumpDiagnostics).  Both emit the same "Label  v0 v1 v2 | v3 ..."
-/// per-child row layout, so the row formatter, the fixed-width value formatters, the
-/// significance-gated header line, and the shared console lock live here to keep the two
-/// dumps column-aligned and mutually non-interleaved.
+/// Console-dump formatting helpers (row layout "Label  v0 v1 v2 | v3 ..." with one column per child,
+/// significance-gated header line, shared console lock) used by the FPU dump (FPUDumpDiagnostics).
 /// </summary>
 internal static class SearchDumpFormatting
 {
@@ -41,7 +37,7 @@ internal static class SearchDumpFormatting
   /// <summary>
   /// When true, dumps are emitted ONLY for calculation invocations where the
   /// corresponding threshold was exceeded (i.e. the header would have been
-  /// red).  Useful for surfacing just the cases where the TPS / RPO machinery
+  /// red).  Useful for surfacing just the cases where the RPO machinery
   /// actually diverges from the standard algorithm.  Default false.
   /// </summary>
   public const bool ONLY_SHOW_SIGNIFICANT = false;
@@ -49,8 +45,7 @@ internal static class SearchDumpFormatting
 
   /// <summary>
   /// Shared lock that serializes an entire multi-line dump for a single invocation,
-  /// preventing rows from concurrent calc threads (or from an FPU dump and a TPS dump)
-  /// from interleaving on the console.
+  /// preventing rows from concurrent calc threads from interleaving on the console.
   /// </summary>
   public static readonly object ConsoleLock = new object();
 

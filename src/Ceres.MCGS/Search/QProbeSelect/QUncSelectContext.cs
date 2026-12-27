@@ -43,8 +43,6 @@ public sealed class QUncSelectContext
   public readonly float ExpectedImprovementCoeff;  // M2
   public readonly float MuCorrectionCoeff;         // M3
   public readonly float UTermSigmaExponent;        // M4
-  public readonly bool TPSLearnedSigma;            // M5a
-  public readonly bool TPSLearnedPrior;            // M5b
 
   public readonly int MinParentN;
   public readonly int MaxChildren;
@@ -55,9 +53,6 @@ public sealed class QUncSelectContext
 
   /// <summary>Any of M1..M4 configured (the select-path methods).</summary>
   public readonly bool SelectMethodsActive;
-
-  /// <summary>M5a or M5b configured (the TPS backup methods).</summary>
-  public readonly bool BackupMethodsActive;
 
   /// <summary>The long horizon is queried only when M2 is on.</summary>
   public readonly bool NeedLongHorizon;
@@ -79,8 +74,6 @@ public sealed class QUncSelectContext
     ExpectedImprovementCoeff = paramsSelect.QUncExpectedImprovementCoeff;
     MuCorrectionCoeff = paramsSelect.QUncMuCorrectionCoeff;
     UTermSigmaExponent = paramsSelect.QUncUTermSigmaExponent;
-    TPSLearnedSigma = paramsSelect.QUncTPSLearnedSigma;
-    TPSLearnedPrior = paramsSelect.QUncTPSLearnedPrior;
     MinParentN = paramsSelect.QUncMinParentN;
     MaxChildren = Math.Min(paramsSelect.QUncMaxChildren, 64);
     EnableStats = paramsSelect.QUncEnableStats;
@@ -88,7 +81,6 @@ public sealed class QUncSelectContext
 
     SelectMethodsActive = SigmaBonusCoeff != 0 || ExpectedImprovementCoeff != 0
                        || MuCorrectionCoeff != 0 || UTermSigmaExponent != 0;
-    BackupMethodsActive = TPSLearnedSigma || TPSLearnedPrior;
     NeedLongHorizon = ExpectedImprovementCoeff != 0;
   }
 
@@ -102,23 +94,5 @@ public sealed class QUncSelectContext
   {
     Interlocked.Increment(ref currentGeneration);
     Stats.Reset();
-  }
-
-
-  /// <summary>
-  /// Cache-ONLY lookup of the short-horizon forecast for a child node, for the TPS
-  /// backup methods (M5a/M5b). NEVER evaluates the model - the backup path must stay
-  /// cheap and lock-free; on a miss the caller falls back to its closed forms.
-  /// </summary>
-  public bool TryGetShortHorizon(int childNodeIndex, int childN, out float mu, out float sigma)
-  {
-    Interlocked.Increment(ref Stats.M5Lookups);
-    bool hit = Cache.TryGet(childNodeIndex, childN, CurrentGeneration, needLong: false,
-                            out mu, out sigma, out float muLongUnused, out float sigmaLongUnused);
-    if (hit)
-    {
-      Interlocked.Increment(ref Stats.M5Hits);
-    }
-    return hit;
   }
 }

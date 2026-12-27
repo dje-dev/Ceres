@@ -18,20 +18,11 @@ using Ceres.Chess;
 using Ceres.MCGS.Graphs.GEdges;
 using Ceres.MCGS.Search.Params;
 using Ceres.MCGS.Search.Phases;
-using Ceres.MCGS.Search.RPO;
 
 namespace Ceres.MCGS.Graphs.GNodes;
 
 public partial struct GNode
 {
-  private static long s_rpoUpdateQErrorCount = 0;
-  private static double s_rpoUpdateQSumSquaredError = 0.0;
-  private static double s_rpoUpdateQMaxAbsError = 0.0;
-  private static long s_rpoUpdateQLastOutputCount = 0;
-  private static readonly object s_rpoUpdateQStatsLock = new object();
-
-  const bool TRACK_STATS = false;
-
   public void ResetQUsingSumWChildrenAndSelf(double sumWChildrenAndSelf, bool refreshSiblingContribution)
   {
     if (CheckmateKnownToExistAmongChildren)
@@ -44,74 +35,6 @@ public partial struct GNode
     double newQPure = N == 0 ? 0 : sumWChildrenAndSelf / N; 
 
     ResetNodeQUsingNewQPure(newQPure, refreshSiblingContribution);
-  }
-
-
-  internal void RPOUpdateQ(bool refreshSiblingContribution, double rpoLambdaP)
-  {
-    Debug.Assert(!Terminal.IsTerminal());
-    if (CheckmateKnownToExistAmongChildren)
-    {
-      return;
-    }
-
-    double orgQ = double.NaN;
-    if (TRACK_STATS)
-    {
-      Debug.Assert(!Terminal.IsTerminal());
-
-      double w = V;
-      int N = 1;
-      for (int i = 0; i < NumEdgesExpanded; i++)
-      {
-        GEdge edge = ChildEdgeAtIndex(i);
-        int n = edge.N;
-        if (n > 0)
-        {
-          N += edge.N;
-          w += -edge.QChild * edge.N;
-        }
-      }
-      orgQ = w / N;
-    }
-
-    double rpoPureQ = RPOTestsNEW.CalcRPOQ(this, Q, NumEdgesExpanded, rpoLambdaP);
-
-    if (TRACK_STATS)
-    {
-      // Keep static running static sufficient statistics for standard deviation of difference between orgQ and rpoPureQ and also max absolute difference
-      lock (s_rpoUpdateQStatsLock)
-      {
-        double error = orgQ - rpoPureQ;
-        double absError = Math.Abs(error);
-        s_rpoUpdateQSumSquaredError += error * error;
-        s_rpoUpdateQErrorCount++;
-
-        if (absError > s_rpoUpdateQMaxAbsError)
-        {
-          s_rpoUpdateQMaxAbsError = absError;
-        }
-
-        if (absError > 0.5)
-        {
-          for (int x=0;x<NumEdgesExpanded;x++)
-          {
-            Console.WriteLine(x + " " + ChildEdgeAtIndex(x));
-          }
-          Console.WriteLine("whoaxx " + this);
-        }
-
-        // Every 1_000,000 dump these stats to Console
-        if (s_rpoUpdateQErrorCount - s_rpoUpdateQLastOutputCount >= 1_000_000)
-        {
-          double rmse = Math.Sqrt(s_rpoUpdateQSumSquaredError / s_rpoUpdateQErrorCount);
-          Console.WriteLine($"RPOUpdateQ Error Statistics - Count: {s_rpoUpdateQErrorCount}, RMSE: {rmse:F6}, Max Abs Error: {s_rpoUpdateQMaxAbsError:F6}");
-          s_rpoUpdateQLastOutputCount = s_rpoUpdateQErrorCount;
-        }
-      }
-    }
-    
-    ResetNodeQUsingNewQPure(rpoPureQ, refreshSiblingContribution);
   }
 
 

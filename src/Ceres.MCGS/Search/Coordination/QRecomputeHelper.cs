@@ -19,7 +19,6 @@ using Ceres.MCGS.Graphs.GEdges;
 using Ceres.MCGS.Graphs.GNodes;
 using Ceres.MCGS.Search.Params;
 using Ceres.MCGS.Search.PUCT;
-using Ceres.MCGS.Search.TPS;
 
 #endregion
 
@@ -29,7 +28,7 @@ namespace Ceres.MCGS.Search.Coordination;
 /// Shared kernel that recomputes a single node's Q from its children using exactly the rule the
 /// engine's backup phase applies. Used by both the full-graph diagnostic (BottomUpQRecalculator)
 /// and the selective amortized propagator (SelectiveQPropagator) so the recompute logic - including
-/// the CB-GPUCT branch and the edge guards - lives in exactly one place.
+/// the Cold Posterior Backup branch and the edge guards - lives in exactly one place.
 /// </summary>
 internal static class QRecomputeHelper
 {
@@ -62,7 +61,6 @@ internal static class QRecomputeHelper
   /// flag is cleared since the edge is now exactly current.
   ///
   /// The recompute mirrors the engine's backup rule:
-  ///   - regularized backup active : the TPS tempered posterior (TPSScoreCalc.ComputeVBar).
   ///   - Cold Posterior Backup     : GNode.ResetQColdPosterior.
   ///   - otherwise                 : pure Q = (sum over children of -edge.Q * edge.N + V) / N.
   /// Edges with N == 0 are skipped (no contribution; also avoids a NaN * 0). The result is
@@ -71,13 +69,11 @@ internal static class QRecomputeHelper
   /// <param name="node"></param>
   /// <param name="snapshotOrEmpty">Snapshot of node Q by index, or empty to read child Q live.</param>
   /// <param name="paramsSelect"></param>
-  /// <param name="regularizedBackupActive">ParamsSelect.RegularizedBackupActive (hoisted by callers).</param>
   /// <param name="engine">Engine to which the node belongs (for the Cold Posterior Backup).</param>
   /// <returns>The newly stored Q value.</returns>
   internal static double RecomputeNodeQ(GNode node,
                                         ReadOnlySpan<double> snapshotOrEmpty,
                                         ParamsSelect paramsSelect,
-                                        bool regularizedBackupActive,
                                         MCGSEngine engine)
   {
     bool useSnapshot = !snapshotOrEmpty.IsEmpty;
@@ -116,15 +112,7 @@ internal static class QRecomputeHelper
       sumChildW += -edge.Q * edge.N;
     }
 
-    if (regularizedBackupActive)
-    {
-      // Mirror MCGSStrategyPUCT.BackupToNode under the TPS backup: store the
-      // tempered-posterior value recomputed from the now-current child stats.
-      double vBar = TPSScoreCalc.ComputeVBar(node, paramsSelect);
-      node.NodeRef.Q = vBar;
-      return vBar;
-    }
-    else if (engine.ColdPosteriorStrength > 0)
+    if (engine.ColdPosteriorStrength > 0)
     {
       // As in MCGSStrategyPUCT.BackupToNode, from the now-current child values.
       node.ResetQColdPosterior(engine.Manager.ParamsSearch, engine.ColdPosteriorStrength, refreshSiblingContribution: false);

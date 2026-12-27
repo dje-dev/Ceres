@@ -37,7 +37,7 @@ namespace Ceres.MCGS.Search.PUCT;
 /// Rows render as "Label                v0 v1 v2 | v3 v4 ..." where the '|'
 /// separator marks the boundary between expanded (visited) children and
 /// unexpanded (FPU-imputed) children.  Shared row/value formatting lives in
-/// SearchDumpFormatting (also used by the TPS backup dump).
+/// SearchDumpFormatting.
 /// </summary>
 internal static class FPUDumpDiagnostics
 {

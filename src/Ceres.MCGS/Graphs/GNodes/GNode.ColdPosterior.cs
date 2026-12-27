@@ -35,7 +35,7 @@ namespace Ceres.MCGS.Graphs.GNodes;
 ///     prior times evidence, with the evidence counted about 8 times more than PUCT counts it when it explores. 
 ///     Moves which were only explored then dilute the value of the node less. 
 ///     This policy maximizes sum(policy * Q) - temperature / sqrt(N) * KL(policy || P),
-///     compare "Monte-Carlo tree search as regularized policy optimization" (Grill et al. 2020) and Search/TPS.
+///     compare "Monte-Carlo tree search as regularized policy optimization" (Grill et al. 2020) and the notes in Search/TPS.
 ///     The name follows the "cold posteriors" of Bayesian deep learning (Wenzel et al. 2020). 
 ///     Only the evidence is sharpened here,
 ///     not the prior.

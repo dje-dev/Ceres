@@ -23,27 +23,13 @@ using Ceres.MCGS.Search.RPO;
 namespace Ceres.MCGS.Search.PUCT;
 
 /// <summary>
-/// Shared policy-imputation helpers built on the RegularizedPolicyOptimum primitive.
-/// Used by the FPU path (PUCTSelector.ApplyRPOImputedFPU, FPUType.PolicyImputedRPO)
-/// and by the TPS backup (TPSScoreCalc.ComputeRobustQ shrinkage targets).
-/// (Formerly part of CBGPUCTScoreCalc; rehomed when the CBGPUCT machinery was
-/// removed in the 2026-07 TPS consolidation.)
+/// Policy-imputation helper used by the FPU path (PUCTSelector.ApplyRPOImputedFPU, FPUType.PolicyImputedRPO).
 /// </summary>
 internal static class RPOImputation
 {
-  // Per-thread scratch for ComputePolicyImpliedQ (reached from both select-phase FPU
-  // and backup-phase TPS shrinkage, so it keeps its own buffer).
-  [ThreadStatic] private static double[] bufferPolicyImpliedQNaN;
-
-  private static readonly RPOOptions SolveOptionsPolicyImputation =
-    new(bisectionIterations: 20, bisectionResidualTol: 1e-7,
-        clampQ: true, minPriorProbability: 0.0);
-
-
   /// <summary>
   /// Computes the base anchor value for per-child Q imputation, dispatched by anchor
-  /// type.  Both PUCTSelector.ApplyRPOImputedFPU (FPU) and the TPS backup call this
-  /// helper so the anchor semantics stay aligned across the imputation sites.
+  /// type.
   ///
   /// qRaw is the per-child observed Q in PARENT perspective (i.e. -edge.Q for visited
   /// children, NaN for unvisited).  Callers that have qRaw in a different form should
@@ -88,40 +74,5 @@ internal static class RPOImputation
       default:
         return node.Q;
     }
-  }
-
-
-  /// <summary>
-  /// Computes the per-child "policy-implied Q" by running the FPU-style RPO imputation
-  /// with all q inputs treated as unknown.  Uses the same machinery as PolicyImputedRPO
-  /// FPU (RPOFPURegularization, PolicyImputationTau, MatchValue anchor at referenceQ)
-  /// but forces every entry to NaN so the result reflects only the policy prior, not
-  /// any observed q.  Used as the per-child shrinkage target for the TPS robust-Q
-  /// shrinkage: for a 0.2%-policy move, the implied Q is low (the network thinks it's
-  /// bad), so noisy observed q's get pulled toward that pessimistic prior rather than
-  /// toward the parent's average Q.
-  /// </summary>
-  internal static void ComputePolicyImpliedQ(ParamsSelect paramsSelect,
-                                             ReadOnlySpan<double> mu, double referenceQ,
-                                             Span<double> output, int n)
-  {
-    Span<double> qNaN = (bufferPolicyImpliedQNaN ??= new double[PUCTScoreCalcVector.MAX_CHILDREN]).AsSpan(0, n);
-    qNaN.Fill(double.NaN);
-
-    RPORegularization regularization = paramsSelect.RPOFPURegularization;
-    // ReverseKL uses no anchor (level set via nanFallbackQ); forward-KL family uses
-    // MatchValue anchor so E_y[q_fill] = referenceQ holds.
-    RPOAnchor anchor = regularization == RPORegularization.ReverseKL
-      ? RPOAnchor.None
-      : new RPOAnchor(RPOAnchorMode.MatchValue, -1, referenceQ);
-
-    double lambda = paramsSelect.PolicyImputationTau;
-
-    RegularizedPolicyOptimum.Solve(mu, qNaN, lambda, anchor, regularization,
-                                   yOut: default,
-                                   qFillOut: output,
-                                   out double _,
-                                   options: SolveOptionsPolicyImputation,
-                                   nanFallbackQ: referenceQ);
   }
 }

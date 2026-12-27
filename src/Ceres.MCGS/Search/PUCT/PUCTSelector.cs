@@ -302,9 +302,7 @@ public static partial class PUCTSelector
       }
 
       // Q-uncertainty methods: per-child score bonuses / U multipliers (M1-M4) applied
-      // inside the score kernels. The driver also runs for M5-only configurations
-      // (returning no adjustments) because select-time gathers are what populate the
-      // per-child forecast cache that the TPS backup (M5a/M5b) reads.
+      // inside the score kernels.
       double[] quncScoreBonus = null;
       double[] quncUMultiplier = null;
       if (quncContext != null && numTargetVisits > 0 && numToProcess > 1)

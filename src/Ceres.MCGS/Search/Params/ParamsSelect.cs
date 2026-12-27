@@ -89,7 +89,7 @@ public record ParamsSelect
 
   /// <summary>
   /// Temperature (lambda) of the policy->Q imputation in RegularizedPolicyOptimum.Solve
-  /// (fills Q for unvisited children = FPU, and the TPS backup shrinkage targets).
+  /// (fills Q for unvisited children = FPU).
   /// Default forward-KL form:  q(a) = anchorQ + tau*(log mu_a - E_mu[log mu]).  Higher tau
   /// spreads imputed Q further by policy (top-policy moves look better, tail moves worse),
   /// sharpening the search toward the policy rather than broadening it; tau -> 0 gives a
@@ -101,7 +101,7 @@ public record ParamsSelect
   /// <summary>
   /// Choice of KL divergence used by the per-child FPU imputation (FPUMode = PolicyImputed
   /// or PolicyImputedRPO).  Default ForwardKLSoftmax preserves the historical Boltzmann
-  /// behavior exactly (and is required by the TPS backup's shrinkage targets).
+  /// behavior exactly.
   /// </summary>
   public RPORegularization RPOFPURegularization = RPORegularization.ForwardKLSoftmax;
 
@@ -124,9 +124,7 @@ public record ParamsSelect
   ///
   /// Options:
   ///   ParentV                  - node.NodeRef.V (raw NN value head; unaffected by search).
-  ///   ParentQ                  - node.Q (search-improved Q; under the TPS backup this is
-  ///                              the previous tempered-posterior V, selfV-blended and
-  ///                              possibly stale).
+  ///   ParentQ                  - node.Q (search-improved Q).
   ///                              This reproduces the legacy FPU anchor value exactly.
   ///   FirstChildElseParentQ    - observed Q of child 0 (parent perspective) if visited,
   ///                              else node.Q.  Useful when child 0 is reliably the
@@ -155,8 +153,6 @@ public record ParamsSelect
   /// legacy behavior: anchor.Value = node.Q in both legacy branches (MatchChild
   /// when child 0 visited, MatchValue otherwise - the mode switch is unrelated to
   /// the value and remains driven by child 0's visit status regardless of this enum).
-  /// (Renamed from CBGPUCT_QAnchorTypeFPU in the 2026-07 TPS consolidation; it is
-  /// genuinely FPU-owned.)
   /// </summary>
   public FPUQAnchorType FPU_QAnchorType = FPUQAnchorType.ParentQ;
 
@@ -249,83 +245,7 @@ public record ParamsSelect
   public bool UseDynamicVLoss = false;
 
 
-  #region TPS (Tempered Posterior Search) parameters
-
-  /// <summary>
-  /// Selects which TPS components are active.  See TPS_PROPOSAL.md and
-  /// TPS_CAMPAIGN_RESULTS.md (harness repo, IntegrationTests) for the design and the
-  /// tuning/ablation evidence.
-  /// </summary>
-  public enum TPSModeType
-  {
-    /// <summary>
-    /// TPS off; standard Ceres PUCT selection and standard Q-pure backup.
-    /// </summary>
-    None,
-
-    /// <summary>
-    /// Standard PUCT selection; TPS tempered-posterior backup
-    /// (TPSScoreCalc.ComputeVBar overwrites node.Q).
-    /// Requires FPUMode=PolicyImputedRPO + RPOFPURegularization=ForwardKLSoftmax
-    /// (the imputation machinery supplies the shrinkage targets), graph mode, and
-    /// ParamsSearch.TrackLeafValueVolatility (the measured-noise oracle; proven
-    /// load-bearing by the 2026-07-13 frozen-s ablation) - all enforced in
-    /// Validate/ValidateAgainst.
-    /// </summary>
-    BackupOnly,
-
-    /// <summary>
-    /// PLACEHOLDER (throws NotImplementedException in Validate): TPS selection.
-    /// A new SELECT algorithm is forthcoming; the exponential-tilt and reverse-KL
-    /// noise-lambda select designs tested in the 2026-07 campaign were removed.
-    /// </summary>
-    SelectOnly,
-
-    /// <summary>
-    /// PLACEHOLDER (throws NotImplementedException in Validate): TPS selection + backup.
-    /// </summary>
-    SelectAndBackup,
-  }
-
-  /// <summary>
-  /// TPS mode (see TPSModeType). Default None = standard Ceres PUCT throughout.
-  /// </summary>
-  public TPSModeType TPS_Mode = TPSModeType.None;
-
-  /// <summary>
-  /// Convenience predicate: TPS tempered-posterior backup is active.
-  /// </summary>
-  [JsonIgnore]
-  public bool TPSBackupActive => TPS_Mode == TPSModeType.BackupOnly
-                              || TPS_Mode == TPSModeType.SelectAndBackup;
-
-  /// <summary>
-  /// Gate for the backup call sites: the TPS recompute-from-children backup replaces
-  /// the standard visit-weighted Q backup.  (Alias of TPSBackupActive, kept as the
-  /// stable name the backup sites reference.)
-  /// </summary>
-  [JsonIgnore]
-  internal bool RegularizedBackupActive => TPSBackupActive;
-
-  /// <summary>
-  /// TPS backup temperature coefficient k_b: tau_backup = k_b * sigma_bar * sqrt(2 ln k),
-  /// with k the number of visited children and sigma_bar the node's measured value-noise
-  /// scale (support-weighted median of the children's standard errors s_i / sqrt(n_i + 1),
-  /// s_i = measured leaf-value volatility).  The sqrt(2 ln k) factor is the analytic
-  /// winner's-curse scale.  Dimensionless.  Default 0.25 from the 2026-07-13 tuning
-  /// campaign (interior optimum; the analytic k_b~1 starting point was ~4x too warm).
-  /// </summary>
-  public float TPS_BackupTemperatureK = 0.25f;
-
-  /// <summary>
-  /// TPS robust-Q prior-confidence scale sigma0: each child's search Q is shrunk toward
-  /// its policy-imputed FPU value with weight w = sigma0^2 / (sigma0^2 + sigma_hat^2)
-  /// (inverse-variance shrinkage).  How much estimated standard error we tolerate before
-  /// distrusting search Q.  Equivalent to James-Stein with K_eff = (s/sigma0)^2 per unit
-  /// support.  Default 0.10 from the 2026-07-13 campaign (interior optimum; smaller
-  /// values over-shrink toward the policy consensus, larger under-guard the max).
-  /// </summary>
-  public float TPS_ShrinkageSigma0 = 0.10f;
+  #region Probe stamp and attention parameters
 
   /// <summary>
   /// Probe stamp weight (experimental; Search/ProbeGraft/ProbeStamps.cs). When > 0, a node
@@ -333,9 +253,8 @@ public record ParamsSelect
   /// parents as q' = (N q + K A) / (N + K) with K = kappa * n0: the probe counts as kappa
   /// pseudo-visits per visit the node had at probe time, and fades as N grows. 0 = off
   /// (byte-identical to the stock engine). Applies to every backup mode (the stamp is
-  /// applied where a child's Q is projected onto a parent edge), but its intended use is
-  /// under TPS_Mode = BackupOnly, whose tilted aggregation propagates the change upward
-  /// without visit dilution.
+  /// applied where a child's Q is projected onto a parent edge). The TPS prefix is historical:
+  /// stamps were first tested together with the TPS backup, which has been removed.
   /// </summary>
   public float TPS_ProbeStampKappa = 0.0f;
 
@@ -364,10 +283,9 @@ public record ParamsSelect
   // Ceres.MCGS.TestSuite/QProbeTrainPy/PHASE2-INTEGRATION.md) forecasts, per child
   // node and visit horizon dN, the distribution N(mu, sigma) of the child's QPure
   // change after dN further visits. The methods below consume (mu, sigma) during
-  // child selection (and optionally TPS backup). ALL METHODS DEFAULT OFF; they
+  // child selection. ALL METHODS DEFAULT OFF; they
   // activate only when QUncModel is set AND at least one coefficient is nonzero.
-  // Multiple methods may be combined, but see the double-counting warning on
-  // QUncMuCorrectionCoeff.
+  // Multiple methods may be combined.
 
   /// <summary>
   /// Path to the Q-uncertainty inline model (.qnn v3, written by qprobetrainpy
@@ -403,8 +321,6 @@ public record ParamsSelect
   /// score with Q + k * mu_i (dN = QUncDnShort, applied in the correct perspective) -
   /// "score where the value is going, not where it is". k in [0,1]; suggested scan
   /// 0.5 / 1.0. 0 = off.
-  /// WARNING: do not combine with QUncTPSLearnedPrior (the same drift would be
-  /// applied twice, once in select and once in backup shrinkage).
   /// </summary>
   public float QUncMuCorrectionCoeff = 0f;
 
@@ -418,22 +334,7 @@ public record ParamsSelect
   public float QUncUTermSigmaExponent = 0f;
 
   /// <summary>
-  /// M5a TPS LEARNED SIGMA: in the TPS backup kernel (TPSScoreCalc), replace the
-  /// closed-form child standard error sigma_hat = s_i/sqrt(n_i+1) with the model's
-  /// sigma_i (dN = QUncDnShort) for shrinkage weighting and temperature. Upgrades
-  /// the proven TPS backup component in place; no select-path change at all.
-  /// </summary>
-  public bool QUncTPSLearnedSigma = false;
-
-  /// <summary>
-  /// M5b TPS LEARNED PRIOR MEAN: in the TPS backup kernel, shrink each child's
-  /// search Q toward Q + mu_i instead of the policy-imputed FPU value (the learned
-  /// drift is a better-informed prior mean). See M3 double-counting warning.
-  /// </summary>
-  public bool QUncTPSLearnedPrior = false;
-
-  /// <summary>
-  /// Short query horizon dN for M1/M3/M4/M5 (0 = use the model header's HorizonN1,
+  /// Short query horizon dN for M1/M3/M4 (0 = use the model header's HorizonN1,
   /// normally 4). The model conditions on dN as an input, so any value is valid.
   /// </summary>
   public int QUncDnShort = 0;
@@ -468,8 +369,7 @@ public record ParamsSelect
   [JsonIgnore]
   public bool QUncAnyMethodActive => QUncModel != null
       && (QUncSigmaBonusCoeff != 0 || QUncExpectedImprovementCoeff != 0
-       || QUncMuCorrectionCoeff != 0 || QUncUTermSigmaExponent != 0
-       || QUncTPSLearnedSigma || QUncTPSLearnedPrior);
+       || QUncMuCorrectionCoeff != 0 || QUncUTermSigmaExponent != 0);
 
   #endregion
 
@@ -702,15 +602,6 @@ public record ParamsSelect
       throw new ArgumentException($"AttentionBonusEpsilon must be >= 0 (got {AttentionBonusEpsilon}).");
     }
 
-    if (TPS_Mode == TPSModeType.SelectOnly || TPS_Mode == TPSModeType.SelectAndBackup)
-    {
-      throw new NotImplementedException(
-        $"TPS_Mode={TPS_Mode}: TPS select is not yet implemented. The Q-uncertainty "
-      + "select methods (QUnc* parameters) are defined but not yet wired - see "
-      + "Ceres.MCGS.TestSuite/QProbeTrainPy/PHASE2-INTEGRATION.md. "
-      + "Use TPS_Mode=BackupOnly or None.");
-    }
-
     if (QUncAnyMethodActive)
     {
       if (!System.IO.File.Exists(QUncModel))
@@ -734,30 +625,6 @@ public record ParamsSelect
       {
         throw new Exception($"QUncDnShort/QUncDnLong must be >= 0 (0 = model header horizon).");
       }
-      if ((QUncTPSLearnedSigma || QUncTPSLearnedPrior) && !TPSBackupActive)
-      {
-        throw new Exception($"QUncTPSLearnedSigma/QUncTPSLearnedPrior require an active TPS backup "
-                          + $"(TPS_Mode=BackupOnly or SelectAndBackup; have {TPS_Mode}).");
-      }
-      if (QUncMuCorrectionCoeff != 0 && QUncTPSLearnedPrior)
-      {
-        throw new Exception("QUncMuCorrectionCoeff and QUncTPSLearnedPrior must not be combined "
-                          + "(the same forecast drift would be applied twice, in select and in backup shrinkage).");
-      }
-    }
-
-    if (TPS_Mode != TPSModeType.None)
-    {
-      if (FPUMode != FPUType.PolicyImputedRPO
-       || FPUModeAtRoot != FPUType.PolicyImputedRPO
-       || RPOFPURegularization != RPORegularization.ForwardKLSoftmax)
-      {
-        throw new Exception($"TPS_Mode={TPS_Mode} requires "
-                          + $"FPUMode=PolicyImputedRPO, FPUModeAtRoot=PolicyImputedRPO, and "
-                          + $"RPOFPURegularization=ForwardKLSoftmax "
-                          + $"(have FPUMode={FPUMode}, FPUModeAtRoot={FPUModeAtRoot}, "
-                          + $"RPOFPURegularization={RPOFPURegularization}).");
-      }
     }
   }
 
@@ -769,36 +636,11 @@ public record ParamsSelect
   /// <param name="paramsSearch"></param>
   internal void ValidateAgainst(ParamsSearch paramsSearch)
   {
-    if (TPSBackupActive && !paramsSearch.TrackLeafValueVolatility)
-    {
-      throw new Exception($"TrackLeafValueVolatility must be set to true when a TPS mode is active "
-                        + $"(TPS_Mode={TPS_Mode}); the leaf-value volatility tracker is the TPS noise oracle.");
-    }
-
     if (QUncAnyMethodActive && !paramsSearch.TrackLeafValueVolatility)
     {
       throw new Exception("TrackLeafValueVolatility must be set to true when any QUnc method is active; "
                         + "the LeafVolatility/SigmaHat/QTrendEW model features were populated in every "
                         + "training row and a live NaN-flagged row would sit off the training manifold.");
-    }
-
-    if (TPS_Mode != TPSModeType.None)
-    {
-      if (!paramsSearch.EnableGraph)
-      {
-        throw new Exception($"TPS_Mode={TPS_Mode} requires ParamsSearch.EnableGraph=true.");
-      }
-      if (paramsSearch.PathTranspositionMode != PathMode.PositionEquivalence)
-      {
-        throw new Exception($"TPS_Mode={TPS_Mode} requires PathTranspositionMode=PositionEquivalence.");
-      }
-
-      if (MCGSParamsFixed.DEBUG_TPS)
-      {
-        Console.WriteLine($"[TPS] active mode={TPS_Mode} "
-                        + $"backup(k_b={TPS_BackupTemperatureK:F3} sigma0={TPS_ShrinkageSigma0:F3}) "
-                        + $"(graph={paramsSearch.EnableGraph}, mode={paramsSearch.PathTranspositionMode})");
-      }
     }
   }
 

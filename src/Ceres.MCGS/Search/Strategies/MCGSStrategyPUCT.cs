@@ -31,7 +31,6 @@ using Ceres.MCGS.Search.Coordination;
 using Ceres.MCGS.Search.Params;
 using Ceres.MCGS.Search.PUCT;
 using Ceres.MCGS.Search.QProbeSelect;
-using Ceres.MCGS.Search.TPS;
 
 #endregion
 
@@ -599,36 +598,6 @@ public sealed class MCGSStrategyPUCT : MCGSSelectBackupStrategyBase
 
 
 
-#if NOT
-  Debug.Assert(Math.Abs(newQ) < 1.2f);
-    node.NodeRef.Q = newQ;
-
-    if (false && node.Graph.TestFlag && node.N > 1 && node.N <= 100 && !node.Terminal.IsTerminal())
-    {
-      GEdge rpoResult = RPOTests.BestMove(node, 
-                                          qWhenNoChildren: (float)node.Q - 0.32f, // not actualy used
-                                          numChildrenToConsider: node.NumEdgesExpanded,
-                                          lambda: 0.5f,
-                                          lambdaPower: 0.5f,
-                                          weighted: false);
-
-      // For total W, using value of node itself plus the Q coming from the RPO calculation
-      double totalW = (-rpoResult.Q * (node.N - 1) )+ (node.V * 1);
-
-      newQ = totalW / node.N;
-      node.NodeRef.Q = newQ;
-      node.NodeRef.D = 0; // ??
-
-      if (includePseudoTranspositions)
-      {
-        throw new NotImplementedException("Need to disable this for comparability (not yet implemented)");
-      }
-    }
-
-  }
-#endif
-
-
   /// <summary>
   /// Returns a uniform "random" double in [0, 1) for the stochastic rounding of the
   /// single-byte RepDrawFraction running average, computed as a DETERMINISTIC hash of
@@ -680,46 +649,6 @@ public sealed class MCGSStrategyPUCT : MCGSSelectBackupStrategyBase
     {
       // Q should have already been set and will not change.
       Debug.Assert(node.Q >= 0.995);
-    }
-    else if (ParamsSelect.TPSBackupActive)
-    {
-      // TPS tempered-posterior backup: store the recomputed value directly as Q.
-      // The existing edge.QChild refresh path then propagates it upward unchanged.
-      // deltaW is intentionally ignored: the value is recomputed from current child stats.
-      double vBar = TPSScoreCalc.ComputeVBar(node, ParamsSelect, null, Engine.QUnc);
-
-      if (MCGSParamsFixed.DEBUG_TPS)
-      {
-        // Fair vanilla comparison: visit-weighted child Q (parent perspective) plus self V.
-        int nc = node.NumEdgesExpanded;
-        double sumChildN = 0;
-        double sumChildW = 0;
-        for (int i = 0; i < nc; i++)
-        {
-          GEdge edge = node.ChildEdgeAtIndex(i);
-          sumChildN += edge.N;
-          sumChildW += -edge.Q * edge.N;
-        }
-        double vanillaQ = (sumChildW + node.NodeRef.V) / (sumChildN + 1);
-
-        // Suppress trace when V essentially matches the vanilla visit-weighted Q
-        // (most backups when the regularization isn't shifting Q meaningfully).
-        const double MIN_DELTA_TO_LOG = 0.25;
-        if (Math.Abs(vBar - vanillaQ) > MIN_DELTA_TO_LOG)
-        {
-          Console.WriteLine($"[TPS] V node=#{node.Index.Index} N={node.N} expanded={nc} "
-                          + $"sumChildN={sumChildN:F0} "
-                          + $"V={vBar:+0.0000;-0.0000} vanilla_Q={vanillaQ:+0.0000;-0.0000} "
-                          + $"delta={(vBar - vanillaQ):+0.0000;-0.0000}");
-        }
-      }
-
-      node.NodeRef.Q = vBar;
-
-      // Update D using running average (unchanged from standard backup).
-      double oldDSum = node.D * startN;
-      double newDSum = oldDSum + deltaD;
-      node.NodeRef.D = newDSum / (startN + deltaN);
     }
     else
     {
@@ -795,10 +724,8 @@ public sealed class MCGSStrategyPUCT : MCGSSelectBackupStrategyBase
       edge.AddUpdateSample(priorMean, newQChild);
     }
 
-    // edge.N is the per-edge visit count (visits along this path to the child).  Any
-    // cross-parent contribution to the visit-target deficit is folded in on the fly
-    // by CBGPUCTScoreCalc.ScoreCalc via the CBGPUCT_CrossParentNFraction blend, so we
-    // no longer overwrite edge.N with child.N in graph-aware mode.
+    // edge.N is the per-edge visit count (visits along this path to the child).  It is
+    // never overwritten with child.N.
     edge.N += deltaN;
     edge.QChild = newQChild;
 

@@ -1,5 +1,9 @@
 # TPS Implementation Campaign — Results & Conclusions (2026-07-13)
 
+> **Note (2026-12-27):** the TPS code was removed; the Cold Posterior Backup (`ParamsSearch.EnableColdPosteriorBackup`,
+> `Graphs/GNodes/GNode.ColdPosterior.cs`) takes its place. The last commit which contains it is `8f70ed75`. The documents in this
+> folder are kept for their results.
+
 Implementation of `TPS_PROPOSAL.md` per `TPS_HANDOFF.md`, one session. All Elo pentanomial
 95%, sequential paired UHO openings, vs pure-default vanilla `ParamsSelect`, small net
 `~T1_DISTILL_256_10_FP16_TRT` unless noted. Success criteria were: ≥ champion (+43.8) on

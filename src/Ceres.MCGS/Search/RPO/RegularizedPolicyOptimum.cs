@@ -67,7 +67,7 @@ public static class RegularizedPolicyOptimum
   // Per-thread scratch reused across Solve calls in place of per-call stackalloc/ArrayPool.
   // Each buffer is lazily allocated once per thread to MAX_ACTIONS and then sliced to the
   // live action count n on every call.  [ThreadStatic] gives each search thread its own set
-  // (no cross-thread sharing), mirroring CBGPUCTScoreCalc / PUCTScoreCalcVector.  The reverse-
+  // (no cross-thread sharing), mirroring PUCTScoreCalcVector.  The reverse-
   // and forward-KL paths never run concurrently on one thread, so the three buffers they share
   // (muNorm, qFill, y) are safe to reuse between them.  Correctness note: every element in
   // [0, n) is fully written before it is read on each call, so the loss of stackalloc's implicit
@@ -376,9 +376,7 @@ public static class RegularizedPolicyOptimum
     // Imputation-only fast path (P1): the caller wants q_fill but not y*.  q_fill is
     // fully determined above (the softmax below never feeds back into it), so the
     // exp-per-action softmax, its normalization, and the v* dot product are skipped.
-    // This is the hot path for the two production imputation call sites: per-child FPU
-    // (PUCTSelector.ApplyRPOImputedFPU) and the CB-GPUCT policy-shaped shrinkage prior
-    // (CBGPUCTScoreCalc.ComputePolicyImpliedQ, invoked on every ComputeVBar backup).
+    // This is the path of the production call site, the per-child FPU (PUCTSelector.ApplyRPOImputedFPU).
     if (yOut.IsEmpty)
     {
       vStarOut = double.NaN;

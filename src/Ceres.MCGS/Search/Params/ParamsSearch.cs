@@ -112,19 +112,7 @@ public record ParamsSearch
     /// Same as TopQIfSufficientN but stricter: a higher minimum visit fraction
     /// (closer to that of the most visited move) is required.
     /// </summary>
-    TopQIfSufficientNStrict,
-
-    /// <summary>
-    /// Use policy regularization (low intensity) using the method described in:
-    /// "Monte-Carlo tree search as regularized policy optimization" by Grill et al (2020)
-    /// </summary>
-    RegularizedPolicyOptimizationLow,
-
-    /// <summary>
-    /// Use policy regularization (high intensity) using the method described in:
-    /// "Monte-Carlo tree search as regularized policy optimization" by Grill et al (2020)
-    /// </summary>
-    RegularizedPolicyOptimizationHigh
+    TopQIfSufficientNStrict
   };
 
   /// <summary>
@@ -724,7 +712,6 @@ public record ParamsSearch
   /// Priors, PUCT and visit counts are unchanged. See GNode.ColdPosterior.cs.
   ///
   /// The other parameters of this region have an effect only if this switch is on, and need no tuning for ordinary use.
-  /// Node values are not affected if the TPS backup is active (ParamsSelect.TPS_Mode).
   ///
   /// Measured at 1000 nodes per move against Stockfish 19: about +40 Elo (networks 256x10 and 512x15, share 0.5).
   /// The gain shrinks in longer searches and is unknown beyond 10,000 nodes (therefore ColdPosteriorFadeStartN).

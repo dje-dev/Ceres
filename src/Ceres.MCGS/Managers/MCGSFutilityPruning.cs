@@ -277,8 +277,6 @@ public class MCGSFutilityPruning
         // reference DoCalcBestMove uses for qualification). The floor (rather than
         // the Q-difference-dependent curve) is used because the move's Q gap may
         // shrink with further search; the floor is the true lower bound.
-        // RPO modes have no N-threshold qualification; the strict floor is retained
-        // for them as a conservative proxy.
         int minNRequired = (int)(bestNEdge.N * ManagerChooseBestMoveMCGS.MinFracNFloor(Manager.ParamsSearch.BestMoveMode));
         earlyStopGapRaw = minNRequired - edge.N;
       }

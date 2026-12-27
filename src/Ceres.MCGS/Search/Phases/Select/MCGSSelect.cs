@@ -52,8 +52,7 @@ namespace Ceres.MCGS.Search.Phases;
 ///   1. Non-terminal evaluated nodes maintain N == 1 + sum(child edge N)
 ///      (asserted on every backup in MCGSStrategyPUCT.BackupToNode). In particular,
 ///      a node with NumEdgesExpanded == 0 has N == 1, which is what makes the
-///      single-visit fast path below safe. CBGPUCT cross-parent absorption is the
-///      one (experimental) feature which relaxes this.
+///      single-visit fast path below safe.
 ///   2. Lock ordering: while holding a node lock (the expansion parent's lock is
 ///      held across child processing), a second node lock may only be acquired
 ///      NON-blockingly (TryAcquireLock / nonBlockingExistingNodeLock), with a
@@ -424,10 +423,9 @@ public class MCGSSelect
     {
       // Shortcut common case: a node with no expanded edges ordinarily has N == 1
       // (see class invariants), so the single visit always goes to (possibly re-sorted)
-      // child 0 and the one-visit accumulator below is exact. The N == 1 guard keeps
-      // this safe under CBGPUCT cross-parent absorption, which can produce N > 1 with
-      // no expanded edges (such nodes must take the full SelectChildren path so the
-      // Q reset below is not computed from a single-visit accumulator).
+      // child 0 and the one-visit accumulator below is exact. The N == 1 guard is
+      // defensive: any node with N > 1 must take the full SelectChildren path so the
+      // Q reset below is not computed from a single-visit accumulator.
       // Reset the reused ThreadStatic array to represent a single visit to first child.
       singleVisitArray ??= new short[1];
       singleVisitArray[0] = 1;
@@ -545,13 +543,7 @@ public class MCGSSelect
       if (MCGSParamsFixed.RESET_Q_DURING_SELECT_PHASE_FROM_ALL_CHILDREN
        && !iterator.ProbeSuppressGraphWrites) // probe mode: the reset writes node Q (heals real desync, not a no-op)
       {
-        if (paramsSelect.TPSBackupActive)
-        {
-          // No-op: under the TPS backup, parent.Q is recomputed by TPSScoreCalc.ComputeVBar
-          // during BackupToNode - resetting it here from the pure visit-weighted child
-          // average would silently overwrite that value every select.
-        }
-        else if (Engine.ColdPosteriorStrength > 0)
+        if (Engine.ColdPosteriorStrength > 0)
         {
           parentNode.ResetQColdPosterior(paramsSearch, Engine.ColdPosteriorStrength, refreshSibling);
         }
@@ -683,7 +675,7 @@ public class MCGSSelect
   /// <summary>
   /// Builds a path that begins at the search root, forcibly descends to a specified inner node
   /// (startNode) along the most-visited ancestor line (at each step choosing the highest-N parent
-  /// edge that is strictly closer to the search root), and then continues normal PUCT/CBGPUCT
+  /// edge that is strictly closer to the search root), and then continues normal PUCT
   /// selection from startNode to a leaf.
   ///
   /// Used by MCGSManager.DoSearchInnerNodes to run "deep rollouts" originating at inner nodes.
@@ -708,7 +700,7 @@ public class MCGSSelect
       return;
     }
 
-    // Continue normal selection (PUCT/CBGPUCT) from startNode.
+    // Continue normal selection (PUCT) from startNode.
     ExtendPathsRecursively(iterator, path, numAttemptedVisits);
   }
 
@@ -2344,8 +2336,6 @@ public class MCGSSelect
     return paramsSelect.CalcQWhenNoChildren(parentNode.IsSearchRoot, parentNode.Q, parentSumPVisited);
   }
 
-
-  internal const bool RPO_CHOOSES_NEW_CHILDREN = false;
 
   // Warn-once guard for the (internal error) duplicate-position diagnostic below.
   // Written without synchronization; a duplicate warning under a race is benign.

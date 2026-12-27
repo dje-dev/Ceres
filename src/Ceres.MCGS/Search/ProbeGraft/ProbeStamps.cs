@@ -40,9 +40,7 @@ namespace Ceres.MCGS.Search.ProbeGraft;
 /// backup read that edge. The weight K/(N+K) is kappa/(1+kappa) at probe time and decays like
 /// 1/N as the net's own visits accumulate, so a stamp the net cannot confirm simply fades.
 ///
-/// Under the TPS (tempered posterior) backup a parent recomputes its value from its children
-/// with an exponentially tilted policy, so a change in one child's projected value reaches the
-/// root without visit dilution once the ancestors are recomputed (RecomputeUpward, CPU only).
+/// Ancestors are brought up to date with the engine's own backup rule (RecomputeUpward, CPU only).
 ///
 /// Enabled by ParamsSelect.TPS_ProbeStampKappa > 0 (mirrored into Graph.ProbeStampKappa at every
 /// search start); with kappa == 0 ProjectChildQ is the identity and the engine is unchanged.
@@ -176,7 +174,7 @@ public static class ProbeStamps
   /// <summary>
   /// After a stamp on <paramref name="node"/>: marks all of its parent edges stale and recomputes
   /// every ancestor up to the search root (deepest first, each node once) from its now-current
-  /// children, using the engine's own backup rule (QRecomputeHelper: TPS tempered posterior, Cold
+  /// children, using the engine's own backup rule (QRecomputeHelper: Cold
   /// Posterior Backup or the visit-weighted mean). No NN evaluations. Must be called where no select or backup can run
   /// concurrently: between staged searches, at the legacy single-iterator post-batch pump, or
   /// inside the backup gate (in-flight visits of an evaluating iterator are invisible to the
@@ -188,7 +186,6 @@ public static class ProbeStamps
                                                 HashSet<int> seenScratch = null)
   {
     double rootBefore = searchRoot.Q;
-    bool regularized = paramsSelect.RegularizedBackupActive;
     int recomputed = 0, moved = 0;
     bool reachedRoot = false;
 
@@ -222,7 +219,7 @@ public static class ProbeStamps
       if (QRecomputeHelper.IsEligibleForRecompute(cur))
       {
         double before = cur.Q;
-        double after = QRecomputeHelper.RecomputeNodeQ(cur, ReadOnlySpan<double>.Empty, paramsSelect, regularized, engine);
+        double after = QRecomputeHelper.RecomputeNodeQ(cur, ReadOnlySpan<double>.Empty, paramsSelect, engine);
         recomputed++;
         if (Math.Abs(after - before) > MOVED_THRESHOLD)
         {

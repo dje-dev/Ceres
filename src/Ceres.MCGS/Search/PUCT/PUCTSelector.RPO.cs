@@ -113,7 +113,7 @@ public static partial class PUCTSelector
                           clampQ: true,
                           minPriorProbability: 0.0);
 
-    // The solver works in double (shared with the CB-GPUCT prior); its output is narrowed into
+    // The solver works in double; its output is narrowed into
     // the float buffer the score kernel loads from.
     double[] solved = rpoResultBuffer ??= new double[PUCTScoreCalcVector.MAX_CHILDREN];
     Span<double> resultSpan = solved.AsSpan(0, numToProcess);

@@ -81,7 +81,7 @@ public partial class MCGSManager
   /// (propagating each leaf value up through the node and its ancestors to the search root).
   ///
   /// explorationMultiplier scales the exploration term used during the descent below each start
-  /// node: for PUCT it multiplies CPUCT, for CB-GPUCT it multiplies the selection LambdaC. A value
+  /// node: it multiplies CPUCT. A value
   /// of 0 yields (effectively) greedy rollouts, which - combined with
   /// stopNodeVisitsIfTerminalReached = true - can be used to drive nodes to a terminal state.
   ///

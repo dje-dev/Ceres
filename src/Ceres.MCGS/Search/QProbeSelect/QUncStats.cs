@@ -39,8 +39,6 @@ public sealed class QUncStats
   public long ChildRowsEvaluated;
   public long FeatureTicks;
   public long EvalTicks;
-  public long M5Lookups;
-  public long M5Hits;
   public long BonusCount;
   public long BonusAbsSumMicroQ;
   long bonusAbsMaxBits;
@@ -61,8 +59,6 @@ public sealed class QUncStats
     Interlocked.Exchange(ref ChildRowsEvaluated, 0);
     Interlocked.Exchange(ref FeatureTicks, 0);
     Interlocked.Exchange(ref EvalTicks, 0);
-    Interlocked.Exchange(ref M5Lookups, 0);
-    Interlocked.Exchange(ref M5Hits, 0);
     Interlocked.Exchange(ref BonusCount, 0);
     Interlocked.Exchange(ref BonusAbsSumMicroQ, 0);
     Interlocked.Exchange(ref bonusAbsMaxBits, 0);
@@ -102,20 +98,17 @@ public sealed class QUncStats
     long featTicks = Interlocked.Read(ref FeatureTicks);
     long evalTicks = Interlocked.Read(ref EvalTicks);
     long bonusCount = Interlocked.Read(ref BonusCount);
-    long m5Lookups = Interlocked.Read(ref M5Lookups);
 
     double hitRate = hits + misses > 0 ? 100.0 * hits / (hits + misses) : 0;
     double usPerRow = rows > 0 ? (evalTicks * 1e6 / Stopwatch.Frequency) / rows : 0;
     double overheadPct = searchSeconds > 0
         ? 100.0 * (featTicks + evalTicks) / ((double)Stopwatch.Frequency * searchSeconds) : 0;
     double bonusMean = bonusCount > 0 ? Interlocked.Read(ref BonusAbsSumMicroQ) * 1e-6 / bonusCount : 0;
-    double m5HitRate = m5Lookups > 0 ? 100.0 * Interlocked.Read(ref M5Hits) / m5Lookups : 0;
 
     return $"[QUNC] parents active {Interlocked.Read(ref ParentsActive):N0} "
          + $"(elided minN {Interlocked.Read(ref ParentsElidedMinN):N0} fast {Interlocked.Read(ref ParentsElidedFast):N0}); "
          + $"child cache hit {hitRate:F1}%; batches {evals:N0} rows {rows:N0} ({usPerRow:F1} us/row); "
          + $"overhead {overheadPct:F2}%; |bonus| mean {bonusMean:F4} max {BonusAbsMax:F4} (n={bonusCount:N0}); "
-         + $"uMult n={Interlocked.Read(ref UMultApplications):N0}; "
-         + $"M5 lookups {m5Lookups:N0} hit {m5HitRate:F1}%";
+         + $"uMult n={Interlocked.Read(ref UMultApplications):N0}";
   }
 }

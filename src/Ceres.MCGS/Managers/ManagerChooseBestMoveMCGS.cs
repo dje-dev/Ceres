@@ -28,7 +28,6 @@ using Ceres.MCGS.Graphs.GNodes;
 using Ceres.MCGS.Search.Coordination;
 using Ceres.MCGS.Search.Params;
 using Ceres.MCGS.Search.Paths;
-using Ceres.MCGS.Search.RPO;
 
 #endregion
 
@@ -378,24 +377,7 @@ public class ManagerChooseBestMoveMCGS
     int thisMoveNum = Node.Graph.Store.NodesStore.PositionHistory.Moves.Count / 2; // convert ply to moves
 
     // Never use Top Q for very small graphs
-    if (Manager.ParamsSearch.BestMoveMode == ParamsSearch.BestMoveModeEnum.RegularizedPolicyOptimizationLow)
-    {
-      const float LAMBDA = 0.125f;
-      const float LAMBDA_POWER = 0.5f;
-      GEdge bestChildEdge = RPOUtils.BestMove(Node, float.NaN, Node.NumEdgesExpanded, LAMBDA, LAMBDA_POWER);
-      return new BestMoveInfoMCGS(BestMoveInfoMCGS.BestMoveReason.SearchResult, position, bestChildEdge, (float)-edgesSortedQ[0].Q, childrenSortedN[0].N,
-                                  BestNSecond, childrenSortedN[0], edgesSortedQ[0]);
-
-    }
-    else if (Manager.ParamsSearch.BestMoveMode == ParamsSearch.BestMoveModeEnum.RegularizedPolicyOptimizationHigh)
-    {
-      const float LAMBDA = 0.175f;
-      const float LAMBDA_POWER = 0.5f;
-      GEdge bestChildEdge = RPOUtils.BestMove(Node, float.NaN, Node.NumEdgesExpanded, LAMBDA, LAMBDA_POWER);
-      return new BestMoveInfoMCGS(BestMoveInfoMCGS.BestMoveReason.SearchResult, position, bestChildEdge, (float)-edgesSortedQ[0].Q, childrenSortedN[0].N,
-                                   BestNSecond, childrenSortedN[0], edgesSortedQ[0]);
-    }
-    else if (Manager.ParamsSearch.BestMoveMode == ParamsSearch.BestMoveModeEnum.TopN)
+    if (Manager.ParamsSearch.BestMoveMode == ParamsSearch.BestMoveModeEnum.TopN)
     {
       // Just return best N (note that tiebreaks are already decided with sort logic above)
       BestMoveInfoMCGS result = new BestMoveInfoMCGS(BestMoveInfoMCGS.BestMoveReason.SearchResult, position, childrenSortedN[0], (float)-edgesSortedQ[0].Q, childrenSortedN[0].N,
@@ -842,7 +824,7 @@ public class ManagerChooseBestMoveMCGS
     const float POWER_STRICT = 25;
 
     // All modes other than the default TopQIfSufficientN use the strict mapping
-    // (TopN and the RPO modes conservatively so).
+    // (TopN conservatively so).
     bool strict = mode != ParamsSearch.BestMoveModeEnum.TopQIfSufficientN;
 
     qDifferenceFromBestQ = Math.Clamp(qDifferenceFromBestQ, 0f, 1f);
@@ -857,8 +839,8 @@ public class ManagerChooseBestMoveMCGS
   /// Absolute minimum fraction of the reference (most visited) move's N required
   /// for a move to qualify as best by Q, i.e. the lower bound of MinFractionNToUseQ
   /// over all Q differences.
-  /// TopN and the RPO modes have no fraction-based qualification of their own;
-  /// they map to the strict floor (conservative).
+  /// TopN has no fraction-based qualification of its own;
+  /// it maps to the strict floor (conservative).
   /// </summary>
   /// <param name="mode"></param>
   /// <returns></returns>
