@@ -82,12 +82,10 @@ public readonly struct SelectTerminationInfo
   public readonly FP16 FortressP;
 
 
-#if ACTION_ENABLED
   /// <summary>
   /// Optional states information about the node.
   /// </summary>
   public readonly Half[] State;
-#endif
 
 
   /// <summary>
@@ -151,9 +149,7 @@ public readonly struct SelectTerminationInfo
     UncertaintyP = uncertaintyP;
     FortressP = fortressP;
 
-#if ACTION_ENABLED
     State = state;
-#endif
   }
 
 

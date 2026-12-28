@@ -117,7 +117,7 @@ public class NNEvaluatorTensorRT : NNEvaluator
   public readonly int[] GpuIDs;
 
   private readonly TensorRT trt;
-  private MultiGPUEnginePool pool;
+  private INNEnginePool pool;
   private OutputTensorInfo[] outputInfos;
   private int largestEngineBatchSize;
 
@@ -316,6 +316,7 @@ public class NNEvaluatorTensorRT : NNEvaluator
   /// <param name="gpuIDs">GPU IDs to use, defaults to [0]</param>
   /// <param name="useCudaGraphs">Enable CUDA graphs for faster inference</param>
   /// <param name="softMaxBatchSize">Soft max batch size (can exceed largest engine via splitting)</param>
+  /// <param name="enginePool">Optional pool with another kind of engine. TensorRT is then not used at all, and the build options are ignored.</param>
   public NNEvaluatorTensorRT(string onnxFileName,
                              ONNXNetExecutor.NetTypeEnum netType,
                              EnginePoolMode poolMode,
@@ -328,7 +329,8 @@ public class NNEvaluatorTensorRT : NNEvaluator
                              bool forceBF16 = false,
                              bool refittable = false,
                              int fp32AllNormsOverride = -1,
-                             NNEvaluatorTensorRT referenceEvaluator = null)
+                             NNEvaluatorTensorRT referenceEvaluator = null,
+                             INNEnginePool enginePool = null)
   {
     if (!File.Exists(onnxFileName))
     {
@@ -342,108 +344,17 @@ public class NNEvaluatorTensorRT : NNEvaluator
     GpuIDs = gpuIDs ?? [0];
     EngineNetworkID = System.IO.Path.GetFileNameWithoutExtension(onnxFileName);
 
-    // Build per-GPU sizes: use provided sizesPerGPU or replicate batchSizes for all GPUs
-    int[][] effectiveSizesPerGPU = new int[GpuIDs.Length][];
-    for (int i = 0; i < GpuIDs.Length; i++)
+    if (enginePool != null)
     {
-      effectiveSizesPerGPU[i] = AdjustToSM(GpuIDs[i], batchSizes);
-    }
-
-    string cacheDir = ONNXExecutor.GetTRTEngineCacheDir(onnxFileName);
-
-    trt = TensorRT.Instance;
-
-    if (!string.IsNullOrEmpty(cacheDir))
-    {
-      System.IO.Directory.CreateDirectory(cacheDir);
-    }
-
-    // Compute max batch size for soft limit (pre-pool creation estimate)
-    int maxEngineBatchSizeAll = poolMode == EnginePoolMode.Range
-                                          ? effectiveSizesPerGPU.Max(s => s[^1])
-                                          : effectiveSizesPerGPU.Max(s => s.Max());
-    maxBatchSize = softMaxBatchSize > 0 ? softMaxBatchSize : maxEngineBatchSizeAll;
-
-    string graphsLabel = useCudaGraphs ? " [CUDA Graphs]" : "";
-    Console.WriteLine($"Creating NNEvaluatorTensorRT for {onnxFileName}{graphsLabel}");
-    Console.WriteLine($"  GPUs: [{string.Join(", ", GpuIDs)}]  Batch sizes: [{string.Join(", ", batchSizes)}]");
-
-    TensorRTBuildOptions options;
-    if (buildOptions.HasValue)
-    {
-      options = buildOptions.Value;
-      options.UseCudaGraphs = useCudaGraphs ? 1 : 0;
+      pool = enginePool;
+      maxBatchSize = softMaxBatchSize > 0 ? softMaxBatchSize : pool.MaxEngineBatchSize;
     }
     else
     {
-      options = TensorRTBuildOptions.Default;
-      options.BuilderOptimizationLevel = optimizationLevel;
-      if (optimizationLevel == 5)
-      {
-        options.TilingOptimizationLevel = 3; // Also do tiling search, but this can be slow.
-      }
-      options.UseFP16 = 1;
-      options.UseBF16 = 0;
-      options.FP32PostAttentionNorm = 1;
-      options.FP32Softmax = 1;
-      options.FP32AllNorms = 3; // scope 3 = smolgen norms only (sufficient, zero perf cost)
-
-      // NOTE: BF16 is best on datacenter cards (works for all nets, no upcasting required)
-      //       Consumer cards can use FP32+post attention norm which is high accuraacy for most nets
-      if (netType == ONNXNetExecutor.NetTypeEnum.TPG)
-      {
-        //options.FP32SmolgenNorm = 1;
-      }
-      options.UseCudaGraphs = useCudaGraphs ? 1 : 0;
+      trt = TensorRT.Instance;
+      pool = CreateTensorRTPool(onnxFileName, netType, poolMode, batchSizes, buildOptions, useCudaGraphs, softMaxBatchSize,
+                                optimizationLevel, forceBF16, refittable, fp32AllNormsOverride, referenceEvaluator);
     }
-
-    if (forceBF16)
-    {
-      options.UseBF16 = 1;
-      options.UseFP16 = 0;
-      options.FP32PostAttentionNorm = 0;
-      options.FP32PostAttentionNormStrict = 0;
-      options.FP32SmolgenNorm = 0;
-      options.FP32Softmax = 0;
-      options.FP32AllNorms = 0;
-    }
-
-    if (refittable)
-    {
-      options.Refittable = 1;
-    }
-
-    if (fp32AllNormsOverride >= 0)
-    {
-      options.FP32AllNorms = fp32AllNormsOverride;
-    }
-
-    options.Validate();
-
-    Console.WriteLine($"  Build options: FP16={options.UseFP16}, BF16={options.UseBF16}, FP32PostAttentionNorm={options.FP32PostAttentionNorm}, FP32Softmax={options.FP32Softmax}, FP32AllNorms={options.FP32AllNorms}, UseCUDAGraphs={options.UseCudaGraphs}");
-
-    const int MIN_BATCH_SIZE_PER_GPU = 6;
-
-    // If a compatible reference evaluator was supplied, share its already-deserialized engine(s)
-    // rather than deserializing/allocating the network weights again. Requires identical engine
-    // identity (same ONNX, GPUs, pool mode, batch sizes) and a non-refittable engine (refit would
-    // mutate the shared weights). Falls back to an independent build otherwise.
-    MultiGPUEnginePool referencePool = null;
-    if (SHARE_REFERENCE_ENGINE_ENABLED && referenceEvaluator != null && !refittable)
-    {
-      if (CanShareEngineWith(referenceEvaluator, onnxFileName, poolMode, batchSizes, GpuIDs))
-      {
-        referencePool = referenceEvaluator.pool;
-        Console.WriteLine("  Sharing engine weights from reference evaluator (no re-deserialize).");
-      }
-      else
-      {
-        Console.WriteLine("  NOTE: reference evaluator engine identity differs; building independent engine (no sharing).");
-      }
-    }
-
-    pool = new MultiGPUEnginePool(trt, onnxFileName, effectiveSizesPerGPU, poolMode, options, 0, 0, GpuIDs,
-                                  MIN_BATCH_SIZE_PER_GPU, cacheDir, referencePool: referencePool);
 
     // Query actual max batch size from pool AFTER construction (may differ if optimization rebuilt engines)
     largestEngineBatchSize = pool.MaxEngineBatchSize;
@@ -586,6 +497,117 @@ public class NNEvaluatorTensorRT : NNEvaluator
 
     // Important to capture possible CUDA graphs and timing statistics up front
     Warmup();
+  }
+
+
+  /// <summary>
+  /// Builds (or loads from the cache) the TensorRT engines. Also sets the maximum batch size.
+  /// </summary>
+  private MultiGPUEnginePool CreateTensorRTPool(string onnxFileName, ONNXNetExecutor.NetTypeEnum netType, EnginePoolMode poolMode,
+                                                int[] batchSizes, TensorRTBuildOptions? buildOptions, bool useCudaGraphs, int softMaxBatchSize,
+                                                int optimizationLevel, bool forceBF16, bool refittable, int fp32AllNormsOverride,
+                                                NNEvaluatorTensorRT referenceEvaluator)
+  {
+    // Build per-GPU sizes: use provided sizesPerGPU or replicate batchSizes for all GPUs
+    int[][] effectiveSizesPerGPU = new int[GpuIDs.Length][];
+    for (int i = 0; i < GpuIDs.Length; i++)
+    {
+      effectiveSizesPerGPU[i] = AdjustToSM(GpuIDs[i], batchSizes);
+    }
+
+    string cacheDir = ONNXExecutor.GetTRTEngineCacheDir(onnxFileName);
+
+    if (!string.IsNullOrEmpty(cacheDir))
+    {
+      System.IO.Directory.CreateDirectory(cacheDir);
+    }
+
+    // Compute max batch size for soft limit (pre-pool creation estimate)
+    int maxEngineBatchSizeAll = poolMode == EnginePoolMode.Range
+                                          ? effectiveSizesPerGPU.Max(s => s[^1])
+                                          : effectiveSizesPerGPU.Max(s => s.Max());
+    maxBatchSize = softMaxBatchSize > 0 ? softMaxBatchSize : maxEngineBatchSizeAll;
+
+    string graphsLabel = useCudaGraphs ? " [CUDA Graphs]" : "";
+    Console.WriteLine($"Creating NNEvaluatorTensorRT for {onnxFileName}{graphsLabel}");
+    Console.WriteLine($"  GPUs: [{string.Join(", ", GpuIDs)}]  Batch sizes: [{string.Join(", ", batchSizes)}]");
+
+    TensorRTBuildOptions options;
+    if (buildOptions.HasValue)
+    {
+      options = buildOptions.Value;
+      options.UseCudaGraphs = useCudaGraphs ? 1 : 0;
+    }
+    else
+    {
+      options = TensorRTBuildOptions.Default;
+      options.BuilderOptimizationLevel = optimizationLevel;
+      if (optimizationLevel == 5)
+      {
+        options.TilingOptimizationLevel = 3; // Also do tiling search, but this can be slow.
+      }
+      options.UseFP16 = 1;
+      options.UseBF16 = 0;
+      options.FP32PostAttentionNorm = 1;
+      options.FP32Softmax = 1;
+      options.FP32AllNorms = 3; // scope 3 = smolgen norms only (sufficient, zero perf cost)
+
+      // NOTE: BF16 is best on datacenter cards (works for all nets, no upcasting required)
+      //       Consumer cards can use FP32+post attention norm which is high accuraacy for most nets
+      if (netType == ONNXNetExecutor.NetTypeEnum.TPG)
+      {
+        //options.FP32SmolgenNorm = 1;
+      }
+      options.UseCudaGraphs = useCudaGraphs ? 1 : 0;
+    }
+
+    if (forceBF16)
+    {
+      options.UseBF16 = 1;
+      options.UseFP16 = 0;
+      options.FP32PostAttentionNorm = 0;
+      options.FP32PostAttentionNormStrict = 0;
+      options.FP32SmolgenNorm = 0;
+      options.FP32Softmax = 0;
+      options.FP32AllNorms = 0;
+    }
+
+    if (refittable)
+    {
+      options.Refittable = 1;
+    }
+
+    if (fp32AllNormsOverride >= 0)
+    {
+      options.FP32AllNorms = fp32AllNormsOverride;
+    }
+
+    options.Validate();
+
+    Console.WriteLine($"  Build options: FP16={options.UseFP16}, BF16={options.UseBF16}, FP32PostAttentionNorm={options.FP32PostAttentionNorm}, FP32Softmax={options.FP32Softmax}, FP32AllNorms={options.FP32AllNorms}, UseCUDAGraphs={options.UseCudaGraphs}");
+
+    const int MIN_BATCH_SIZE_PER_GPU = 6;
+
+    // If a compatible reference evaluator was supplied, share its already-deserialized engine(s)
+    // rather than deserializing/allocating the network weights again. Requires identical engine
+    // identity (same ONNX, GPUs, pool mode, batch sizes) and a non-refittable engine (refit would
+    // mutate the shared weights). Falls back to an independent build otherwise.
+    MultiGPUEnginePool referencePool = null;
+    if (SHARE_REFERENCE_ENGINE_ENABLED && referenceEvaluator != null && !refittable)
+    {
+      if (CanShareEngineWith(referenceEvaluator, onnxFileName, poolMode, batchSizes, GpuIDs))
+      {
+        referencePool = (MultiGPUEnginePool)referenceEvaluator.pool;
+        Console.WriteLine("  Sharing engine weights from reference evaluator (no re-deserialize).");
+      }
+      else
+      {
+        Console.WriteLine("  NOTE: reference evaluator engine identity differs; building independent engine (no sharing).");
+      }
+    }
+
+    return new MultiGPUEnginePool(trt, onnxFileName, effectiveSizesPerGPU, poolMode, options, 0, 0, GpuIDs,
+                                  MIN_BATCH_SIZE_PER_GPU, cacheDir, referencePool: referencePool);
   }
 
   private static readonly object warmupLock = new();
@@ -2619,7 +2641,7 @@ public class NNEvaluatorTensorRT : NNEvaluator
   static bool CanShareEngineWith(NNEvaluatorTensorRT reference, string onnxFileName,
                                  EnginePoolMode poolMode, int[] batchSizes, int[] gpuIDs)
   {
-    return reference?.pool != null
+    return reference?.pool is MultiGPUEnginePool
         && string.Equals(reference.ONNXFileName, onnxFileName, StringComparison.Ordinal)
         && reference.PoolMode == poolMode
         && reference.GpuIDs.AsSpan().SequenceEqual(gpuIDs)

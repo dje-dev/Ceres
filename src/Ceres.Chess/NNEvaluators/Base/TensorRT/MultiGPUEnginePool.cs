@@ -27,7 +27,7 @@ namespace Ceres.Chess.NNEvaluators.TensorRT;
 /// <summary>
 /// Multi-GPU engine pool that distributes work across multiple GPUs.
 /// </summary>
-public sealed class MultiGPUEnginePool : IDisposable
+public sealed class MultiGPUEnginePool : INNEnginePool
 {
   /// <summary>
   /// Maximum number of GPUs supported for stackalloc optimization.

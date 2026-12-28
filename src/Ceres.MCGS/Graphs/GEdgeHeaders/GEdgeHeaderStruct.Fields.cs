@@ -37,13 +37,9 @@ public struct GEdgeHeaderStruct : IEquatable<GEdgeHeaderStruct>
   #region Fields if unexpanded
 
   // First two fields overlap with edgeBlockIndex, used only when edge not yet allocated
-  [FieldOffset(0)] private FP16 p; // N.B. must appear at same offset as edgeBlockIndex
+  // See PolicyAndActionPacked. N.B. must appear at same offset as edgeBlockIndex
+  [FieldOffset(0)] private ushort policyAndAction;
   [FieldOffset(2)] private ushort encodedMoveRawValue;
-
-#if ACTION_ENABLED
-  [FieldOffset(4)] private FP16 actionV;
-  [FieldOffset(6)] private FP16 actionU;
-#endif
 
   /// <summary>
   /// The uppermost bit must be cleared when storing a move, since it would make the header appear to be expanded.
@@ -62,9 +58,9 @@ public struct GEdgeHeaderStruct : IEquatable<GEdgeHeaderStruct>
 
 
   /// <summary>
-  /// Reads the raw FP16 at offset 0 (the P field) without checking IsExpanded.
+  /// Reads the policy prior without checking IsExpanded.
   /// </summary>
-  internal readonly FP16 RawP => p;
+  internal readonly FP16 RawP => PolicyAndActionPacked.UnpackPolicy(policyAndAction);
 
      
   // Because the uppermost bit is used to distinguish 
@@ -88,7 +84,7 @@ public struct GEdgeHeaderStruct : IEquatable<GEdgeHeaderStruct>
     get
     {
       Debug.Assert(!IsExpanded);
-      return p;
+      return RawP;
     }
   }
 
@@ -118,33 +114,39 @@ public struct GEdgeHeaderStruct : IEquatable<GEdgeHeaderStruct>
     }
   }
 
-#if ACTION_ENABLED
-
   /// <summary>
-  /// Action head value.
+  /// Neural network policy value as float (faster than conversion of P if packed with an action value).
   /// </summary>
-  public readonly FP16 ActionV
+  public readonly float PAsFloat
   {
     [DebuggerStepThrough]
     get
     {
-      return actionV;
+      Debug.Assert(!IsExpanded);
+      return PolicyAndActionPacked.UnpackPolicyAsFloat(policyAndAction);
     }
   }
 
+
   /// <summary>
-  /// Action head value uncertainty.
+  /// Action head value (NaN if none), rounded as described at PolicyAndActionPacked.
+  /// Only for unexpanded edges, afterwards the value is found in GEdgeStruct.ActionV.
   /// </summary>
-  public readonly FP16 ActionU
+  public readonly float ActionV
   {
     [DebuggerStepThrough]
     get
     {
-      return actionU;
+      Debug.Assert(!IsExpanded);
+      return PolicyAndActionPacked.ActionValueFromCode(PolicyAndActionPacked.UnpackActionCode(policyAndAction));
     }
   }
 
-#endif
+  /// <summary>
+  /// Action head value uncertainty (not stored, because no network provides it).
+  /// </summary>
+  public readonly FP16 ActionU => FP16.NaN;
+
 
 
   /// <summary>
@@ -154,19 +156,14 @@ public struct GEdgeHeaderStruct : IEquatable<GEdgeHeaderStruct>
   /// <param name="p"></param>
   /// <param name="actionV"></param>
   /// <param name="actionU"></param>
-  public GEdgeHeaderStruct(EncodedMove move, FP16 p, FP16 actionV, FP16 actionU)
+  public GEdgeHeaderStruct(EncodedMove move, FP16 p, float actionV, FP16 actionU)
   {
     // When using the unexpanded fields, edgeBodyStructIndex is not used.
     // Note: Since this is an explicit layout, C# requires we initialize both sets of fields.
     edgeBlockIndex = 0;
 
-    this.p = p;
+    policyAndAction = PolicyAndActionPacked.Pack(p, PolicyAndActionPacked.CodeFromActionValue(actionV));
     encodedMoveRawValue = (ushort)(move.RawValue & MoveMask);
-
-#if ACTION_ENABLED
-    this.actionV = actionV;
-    this.actionU = actionU;
-#endif
   }
 
 
@@ -177,17 +174,12 @@ public struct GEdgeHeaderStruct : IEquatable<GEdgeHeaderStruct>
   /// <param name="p"></param>
   /// <param name="actionV"></param>
   /// <param name="actionU"></param>
-  internal void SetUnexpandedValues(EncodedMove move, FP16 p, FP16 actionV, FP16 actionU)
+  internal void SetUnexpandedValues(EncodedMove move, FP16 p, float actionV, FP16 actionU)
   {
     Debug.Assert(IsUnintialized);
 
-    this.p = p;
+    policyAndAction = PolicyAndActionPacked.Pack(p, PolicyAndActionPacked.CodeFromActionValue(actionV));
     encodedMoveRawValue = (ushort)(move.RawValue & MoveMask);
-
-#if ACTION_ENABLED
-    this.actionV = actionV;
-    this.actionU = actionU;
-#endif
   }
 
 
@@ -198,7 +190,7 @@ public struct GEdgeHeaderStruct : IEquatable<GEdgeHeaderStruct>
   internal void SetUnexpandedP(FP16 p)
   {
     Debug.Assert(!IsExpanded);
-    this.p = p;
+    policyAndAction = PolicyAndActionPacked.Pack(p, PolicyAndActionPacked.UnpackActionCode(policyAndAction));
   }
 
 
@@ -229,16 +221,6 @@ public struct GEdgeHeaderStruct : IEquatable<GEdgeHeaderStruct>
   {
     string detail;
 
-#if ACTION_ENABLED
-    if (IsExpanded)
-    {
-      detail = $"Edge block={EdgeStoreBlockIndex}, AV={(float)ActionV,6:F2},AU={(float)ActionU,6:F2}";
-    }
-    else
-    {
-      detail = $"Move={Move.AlgebraicStr},P={P * 100.0f,6:F2},AV={(float)ActionV,6:F2},AU={(float)ActionU,6:F2}";
-    }
-#else
     if (IsExpanded)
     {
       detail = $"Edge block={EdgeStoreBlockIndex}";
@@ -246,8 +228,8 @@ public struct GEdgeHeaderStruct : IEquatable<GEdgeHeaderStruct>
     else
     {
       detail = $"Move={Move.AlgebraicStr},P={P * 100.0f,6:F2}";
+      detail += $",AV={(float)ActionV,6:F2}";
     }
-#endif
     return "<GEdgeHeaderStruct " + detail + ">";
   }
 
@@ -256,14 +238,7 @@ public struct GEdgeHeaderStruct : IEquatable<GEdgeHeaderStruct>
 
   public bool Equals(GEdgeHeaderStruct other)
   {
-#if ACTION_ENABLED
-      return p.Equals(other.p) &&
-             encodedMoveRawValue == other.encodedMoveRawValue &&
-             actionV.Equals(other.actionV) &&
-             actionU.Equals(other.actionU);      
-#else
-    return p.Equals(other.p) && encodedMoveRawValue == other.encodedMoveRawValue;
-#endif
+    return edgeBlockIndex == other.edgeBlockIndex; // covers all fields
   }
 
 

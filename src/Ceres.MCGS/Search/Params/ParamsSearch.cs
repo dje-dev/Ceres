@@ -714,10 +714,13 @@ public record ParamsSearch
   /// The other parameters of this region have an effect only if this switch is on, and need no tuning for ordinary use.
   ///
   /// Measured at 1000 nodes per move against Stockfish 19: about +40 Elo (networks 256x10 and 512x15, share 0.5).
-  /// The gain shrinks in longer searches and is unknown beyond 10,000 nodes (therefore ColdPosteriorFadeStartN).
+  /// In games of the 512x15 against itself: +39 +- 5 Elo with about 33,000 visits of the root (then still
+  /// with fading), +23 +- 7 Elo with about 98,000 (without against with fading). In searches of 100,000 to
+  /// 30 million visits the value of the root is closer to Stockfish 19 than with the plain average (error
+  /// 14% to 23% smaller on random positions), therefore there is no fading by default.
   /// Computing time: 1% to 5% more.
   /// </summary>
-  public bool EnableColdPosteriorBackup = false;
+  public bool EnableColdPosteriorBackup = true;
 
   /// <summary>
   /// Share of the value of the cold posterior in the Q of a node (0 to 1).
@@ -749,13 +752,15 @@ public record ParamsSearch
   public float ColdPosteriorUncertaintyFloor = 0.1f;
 
   /// <summary>
-  /// Full strength of the Cold Posterior Backup up to this number of visits of the search root, then falling with the logarithm of the visits to
-  /// nothing at ColdPosteriorFadeEndN. From there on the plain average is used, without extra computing time. 0 = no fading.
+  /// 0 = no fading: even a very large search consists mostly of small subtrees, and these need the correction.
+  /// Otherwise the Cold Posterior Backup has full strength up to this number of visits of the search root,
+  /// then it falls with the logarithm of the visits to nothing at ColdPosteriorFadeEndN.
+  /// From there on the plain average is used, without extra computing time.
   /// </summary>
-  public int ColdPosteriorFadeStartN = 10_000;
+  public int ColdPosteriorFadeStartN = 0;
 
   /// <summary>
-  /// See ColdPosteriorFadeStartN.
+  /// See ColdPosteriorFadeStartN (no effect if that is 0).
   /// </summary>
   public int ColdPosteriorFadeEndN = 100_000;
 

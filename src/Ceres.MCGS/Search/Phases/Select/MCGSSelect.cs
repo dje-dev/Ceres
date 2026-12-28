@@ -1044,7 +1044,7 @@ public class MCGSSelect
     if (iterator.IsApproachingMaxPathCapacity // for example, when a prefetch operation has reached the target
      || deepRolloutTooDeep
      || maxDepthReached
-     || pathsSet.NNEvalBudgetExhausted) // fill-to-capacity pass has reached its NN slot budget
+     || pathsSet.NNEvalBudgetExhausted) // batch has reached its NN slot budget
     {
       path.TerminationReason = MCGSPathTerminationReason.Abort;
       if (path.NumVisitsInPath > 0)

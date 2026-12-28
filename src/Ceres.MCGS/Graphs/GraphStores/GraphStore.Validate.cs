@@ -376,7 +376,6 @@ internal class GraphStoreValidator
 
   private unsafe GNode ValidateChildEdges(bool isQuiescent, int i, GNodeStruct nodeR, GNode node)
   {
-    Span<GEdgeHeaderStruct> headerStructs = node.EdgeHeadersSpan;
 
     int childIndexInParent = 0;
     int sumEdgeN = 0;
@@ -386,7 +385,6 @@ internal class GraphStoreValidator
       sumEdgeN += childEdge.N;
       sumEdgeW += childEdge.N * childEdge.Q;
 
-      GEdgeHeaderStruct edgeHeaderStruct = headerStructs[childIndexInParent];
       AssertNode(childEdge.IsExpanded, "Unexpanded edge returned by ChildEdgesExpanded", i, in nodeR);
 
       if (childEdge.ChildNodeHasDrawKnownToExist)
@@ -394,22 +392,10 @@ internal class GraphStoreValidator
         AssertNode(childEdge.ChildNode.DrawKnownToExistAmongChildren, () => $"Edge {childEdge} had ChildNodeHasDrawKnownToExist but the child node had false for DrawKnownToExistAmongChildren", i);
       }
 
-      // Verify equality of fields copied over from GEdgeHeader into GEdge that are also retained in GEdgeHeader
       if (!childEdge.Type.IsTerminal())
       {
         int nExpectedFromChild = childEdge.N - childEdge.NDrawByRepetition;
         AssertNode(nExpectedFromChild <= childEdge.ChildNode.N, () => $"Edge N exceeded child N ({childEdge.N} vs {childEdge.ChildNode.N})", childEdge.ChildNode.Index.Index);
-
-#if ACTION_ENABLED
-        if (MCGSParamsFixed.GEDGE_HAS_ACTIONV)
-        { 
-          // Do not apply this test if terminal edge, since the action V will have been overwritten in the edge
-          // but currently that overwriting is not replicated at the GEdgeHeaderStruct level
-          AssertNode(MathUtils.EqualsOrBothNaN(childEdge.ActionV, edgeHeaderStruct.ActionV),
-                                               () => $"Chlid/MoveInfo disagreement on ActionV of {childEdge.ActionV} vs {edgeHeaderStruct.ActionV} at move index {childIndexInParent}", i);
-        // TODO: if/when we also copy over ActionU, then enable this    AssertNode(MathUtils.EqualsOrBothNaN(child.ActionU, moveInfo.ActionU), $"Chlid/MoveInfo disagreement on ActionU of {child.ActionU} vs {moveInfo.ActionU} at move index {visitToChildIndex}", i, in nodeR);
-        }
-#endif
       }
 
       if (!graph.GraphEnabled)
@@ -639,18 +625,9 @@ internal class GraphStoreValidator
         }
         else
         {
-          // Do not apply this test if terminal edge, since the action V will have been overwritten in the edge
-          // but currently that overwriting is not replicated at the GEdgeHeaderStruct level
-#if ACTION_ENABLED
-          if (MCGSParamsFixed.GEDGE_HAS_ACTIONV)
-          {
-            AssertNode(MathUtils.EqualsOrBothNaN(childEdge.ActionV, gEdgeHeaderStruct.ActionV), $"ActionV of child specified in edge does not match", i, in nodeR);
-          }
-#endif
           AssertNodeQuiescent(Math.Abs(childEdge.Q) < 1.50, () => $"Child edge's Q was unreasonable {childEdge.Q}", i);
           
         }
-        // if we someday also copy ActionU: AssertNode(MathUtils.EqualsOrBothNaN(childEdge.ActionU, gEdgeHeaderStruct.ActionU), $"ActionU of child specified in edge does not match", i, in nodeR);
 
         // If we appeared not at the first offset in the allocated block,
         // verify all prior block entries are initialized
@@ -680,10 +657,9 @@ internal class GraphStoreValidator
         // Verify policy non-negative.
         AssertNode(gEdgeHeaderStruct.P >= 0, () => $"MoveInfo policy was negative: {gEdgeHeaderStruct.P}", i);
 
-        // Verify unexpanded edges appear in non-ascending order by prior probability (unless action head enabled).
-#if !ACTION_ENABLED
-        AssertNode(gEdgeHeaderStruct.P <= lastP, () => $"Unexpanded children were not in non-ascending order by prior probability: {gEdgeHeaderStruct.P} vs. {lastP}", i);
-#endif
+        // Verify unexpanded edges appear in non-ascending order by prior probability
+        // (unless the network has an action head, then they may have been resorted).
+        AssertNode(graph.HasAction || gEdgeHeaderStruct.P <= lastP, () => $"Unexpanded children were not in non-ascending order by prior probability: {gEdgeHeaderStruct.P} vs. {lastP}", i);
         lastP = gEdgeHeaderStruct.P;
       }
 

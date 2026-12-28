@@ -24,6 +24,7 @@ using System.Threading;
 
 using Ceres.Chess.LC0.Batches;
 using Ceres.Chess.NetEvaluation.Batch;
+using Ceres.Chess.NNEvaluators.CNET;
 using Ceres.Chess.NNEvaluators.Defs;
 using Ceres.Chess.UserSettings;
 
@@ -400,7 +401,8 @@ namespace Ceres.Chess.NNEvaluators.Remote
         NNRemoteResultFlags resultFlags = NNRemoteSerializer.BuildResultFlags(evaluator);
 
         // Try to resolve the network file path for staleness detection.
-        string networkFilePath = ResolveNetworkFilePath(netSpec);
+        // (The CNET engine does not use the ONNX file, but one of its own.)
+        string networkFilePath = evaluator is NNEvaluatorCNET evaluatorCNET ? evaluatorCNET.ONNXFileName : ResolveNetworkFilePath(netSpec);
 
         CachedEvaluator entry = new CachedEvaluator(evaluator, resultFlags, key, networkFilePath);
         entry.ActiveUsers = 1;

@@ -10,13 +10,6 @@
     <AnalysisLevel>latest</AnalysisLevel>
   </PropertyGroup>
 
-  <PropertyGroup>
-    <!-- Toggle action-head support. Set to true to enable, false to disable.
-         Override per build with: dotnet build -p:ActionEnabled=true -->
-    <ActionEnabled Condition="'$(ActionEnabled)' == ''">false</ActionEnabled>
-    <DefineConstants Condition="'$(ActionEnabled)' == 'true'">$(DefineConstants);ACTION_ENABLED</DefineConstants>
-  </PropertyGroup>
-
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|AnyCPU'">
     <OutputPath>..\..\artifacts\debug</OutputPath>
     <DefineConstants>$(DefineConstants);DEBUG;TRACE</DefineConstants>

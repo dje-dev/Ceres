@@ -621,6 +621,13 @@ public partial class MCGSEngine
   }
 
 
+  /// <summary>
+  /// Maximum number of visits in a batch for the net and the devices in use.
+  /// </summary>
+  internal int MaxBatchSizeForNet
+    => OptimalBatchSizeCalculator.MaxBatchSizeForNet(Manager.ParamsSearch.Execution.MaxBatchSize,
+                                                     cachedNumDevicesInEvaluator, cachedNetFileSizeBytes);
+
   public int GetNextBatchSize(int hardMaxRootN)
   {
     int numVisitsNeededRemaining = hardMaxRootN - SearchRootNode.N - numVisitsInFlight;
@@ -1115,23 +1122,19 @@ public partial class MCGSEngine
                      in position,
                      moves,
                      in policies.Span[policyActionIndex],
-#if ACTION_ENABLED
                      Manager.NNEvaluator0.HasAction,
                      in actionVectorRef, // TODO: pass structs using in for performance
-#endif
                      Manager.NNEvaluator0.PolicyReturnedSameOrderMoveList);
 
       const bool DEBUG = false;
       if (node.Graph.Store.HasState)
       {
-#if ACTION_ENABLED
 
         if (DEBUG && evalResult.State != null)
         {
           Console.WriteLine(node.Index.Index + " STATE_SET " + evalResult.State[0]);
         }
         node.Graph.Store.AllStateVectors[node.Index.Index] = evalResult.State;
-#endif
       }
     }
   }

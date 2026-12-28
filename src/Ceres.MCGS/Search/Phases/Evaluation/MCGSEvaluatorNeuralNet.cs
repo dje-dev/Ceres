@@ -484,7 +484,6 @@ public sealed class MCGSEvaluatorNeuralNet : IDisposable
           lossP = (FP16)(lossPAdj / sum);
         }
 
-#if ACTION_ENABLED
         // If ActionHeadWeightInV is nonzero, blend the action head value from the parent
         // (if accessible) into the V that will be stored on this newly created node.
         float actionHeadWeight = engine.Manager.ParamsSearch.ActionHeadWeightInV;
@@ -492,7 +491,6 @@ public sealed class MCGSEvaluatorNeuralNet : IDisposable
         {
           BlendActionHeadValue(path, actionHeadWeight, ref winP, ref lossP);
         }
-#endif
 
         (Memory<CompressedPolicyVector> policies, int index) policyInfo;
         Memory<CompressedActionVector> actionArray = default;
@@ -607,7 +605,6 @@ public sealed class MCGSEvaluatorNeuralNet : IDisposable
   }
 
 
-#if ACTION_ENABLED
   /// <summary>
   /// Blends the action head value from the parent node into the value head evaluation.
   /// </summary>
@@ -624,19 +621,18 @@ public sealed class MCGSEvaluatorNeuralNet : IDisposable
     // Only proceed if parent is evaluated and has valid edge headers
     if (parentNode.IsEvaluated && childIndexInParent >= 0 && childIndexInParent < parentNode.NumPolicyMoves)
     {
-      Span<GEdgeHeaderStruct> parentEdgeHeaders = parentNode.EdgeHeadersSpan;
-      FP16 parentActionV = parentEdgeHeaders[childIndexInParent].ActionV;
+      float parentActionV = leafVisit.ParentChildEdge.ActionV;
 
       // ActionV from the parent is the parent's prediction of the child's V.
       // It is stored from the child's perspective (same as value head convention).
-      if (!FP16.IsNaN(parentActionV))
+      if (!float.IsNaN(parentActionV))
       {
         // Compute the current V from the value head: V = WinP - LossP
         float valueHeadV = (float)winP - (float)lossP;
 
         // Blend the action head value into the value head V
         // The action head value is already in the same convention (W-L from child's perspective)
-        float blendedV = (1.0f - actionHeadWeight) * valueHeadV + actionHeadWeight * (float)parentActionV;
+        float blendedV = (1.0f - actionHeadWeight) * valueHeadV + actionHeadWeight * parentActionV;
 
         // Convert blended V back to WinP and LossP while preserving DrawP
         // V = W - L, and W + D + L = 1, so D = 1 - W - L
@@ -665,7 +661,6 @@ public sealed class MCGSEvaluatorNeuralNet : IDisposable
       }
     }
   }
-#endif
 
 
   void RunLocal(MCGSEngine engine, ListBounded<MCGSPath> paths, bool deferRetrieveResults = false)

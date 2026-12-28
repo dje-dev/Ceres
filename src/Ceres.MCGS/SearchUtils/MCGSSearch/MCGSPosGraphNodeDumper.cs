@@ -157,23 +157,13 @@ public static class MCGSPosGraphNodeDumper
 
     float pctOfVisits = node.IsSearchRoot || !hasParent ? 100.0f : (100.0f * node.N / parentNode.N);
 
-    // Action V: read from the edge header (action data lives there, not on the edge struct).
+    // Action V: kept in the edge once the move is expanded.
     // Blank if NN evaluator doesn't expose action head, no parent edge, or value is NaN.
     float actionVDisplay = float.NaN;
-#if ACTION_ENABLED
-    if (manager.NNEvaluator0.HasAction && hasParent && indexInParent >= 0)
+    if (manager.NNEvaluator0.HasAction && hasParent && !edge.IsNull)
     {
-      Span<GEdgeHeaderStruct> headers = parentNode.EdgeHeadersSpan;
-      if (indexInParent < headers.Length)
-      {
-        float a = (float)headers[indexInParent].ActionV;
-        if (!float.IsNaN(a))
-        {
-          actionVDisplay = a;
-        }
-      }
+      actionVDisplay = edge.ActionV;
     }
-#endif
 
     // SAN of the move leading into this node (blank for root).
     string san = node.IsSearchRoot || !hasParent || edge.IsNull

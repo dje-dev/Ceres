@@ -1066,6 +1066,7 @@ public unsafe partial class Graph : IDisposable
     thisEdgeRef.Type = Math.Abs(edgeV) <= (EvaluatorSyzygy.BLESSED_WIN_LOSS_MAGNITUDE + 0.01f) ? GEdgeStruct.EdgeType.TerminalEdgeDrawn : GEdgeStruct.EdgeType.TerminalEdgeDecisive;
     thisEdgeRef.P = thisEdgeHeader.P;
     thisEdgeRef.Move = thisEdgeHeader.Move;
+    thisEdgeRef.ActionV = thisEdgeHeader.ActionV;
 
     //      thisEdgeRef.W = numVisits * edgeV;
     //      thisEdgeRef.DSum = edgeV == 0 ? numVisits : 0;
@@ -1236,10 +1237,7 @@ public unsafe partial class Graph : IDisposable
     thisEdgeRef.Type = GEdgeStruct.EdgeType.ChildEdge;
     thisEdgeRef.P = thisEdgeHeader.P;
     thisEdgeRef.Move = thisEdgeHeader.Move;
-#if ACTION_ENABLED
     thisEdgeRef.ActionV = thisEdgeHeader.ActionV;
-    thisEdgeRef.ActionU = thisEdgeHeader.ActionU;
-#endif
     thisEdgeRef.ChildNodeIndex = childNode.Index;
 
     if (childNode.IsEvaluated)
@@ -1407,16 +1405,9 @@ public unsafe partial class Graph : IDisposable
 
     // Copy the expanded edges one at a time
     // (since the source node headers are now just pointers we need to follow to get header info).
-    // GEdgeStruct.ActionV is currently a stub, not ActionV only available on head headers.
-    ReadOnlySpan<GEdgeHeaderStruct> copyFromHeadersForExpanded = copyFrom.EdgeHeadersSpan;
     foreach ((GEdge edge, int childIndex) in copyFrom.ChildEdgesExpandedWithIndex)
     {
-#if ACTION_ENABLED
-      ref readonly GEdgeHeaderStruct srcHdr = ref copyFromHeadersForExpanded[childIndex];
-      copyToHeaders[childIndex].SetUnexpandedValues(edge.Move, edge.P, srcHdr.ActionV, srcHdr.ActionU);
-#else
-      copyToHeaders[childIndex].SetUnexpandedValues(edge.Move, edge.P, FP16.NaN, FP16.NaN);
-#endif
+      copyToHeaders[childIndex].SetUnexpandedValues(edge.Move, edge.P, edge.ActionV, FP16.NaN);
     }
 
     // Copy unexpanded edges as just a sequence of records.
@@ -1482,9 +1473,9 @@ public unsafe partial class Graph : IDisposable
     // Only bound when their consumer is enabled; see GatheredChildStats.GATHER_UNCERTAINTY.
     Span<float> uv = GatheredChildStats.GATHER_UNCERTAINTY ? stats.UV.Span : default;
     Span<float> up = GatheredChildStats.GATHER_UNCERTAINTY ? stats.UP.Span : default;
-#if ACTION_ENABLED
+    // Filled only if the network has an action head, nothing reads the values otherwise.
     Span<float> a = stats.A.Span;
-#endif
+    bool hasAction = HasAction;
 
     int numEdgesExpanded = node.NumEdgesExpanded;
     bool isIteratorIDZero = iteratorID == 0;
@@ -1546,9 +1537,10 @@ public unsafe partial class Graph : IDisposable
 
         p[i] = refEdge.P;
         n[i] = refEdge.N;
-#if ACTION_ENABLED
-        a[i] = (float)childEdgeHeaders[i].ActionV; // Read from header (survives expansion; edge struct has no storage)
-#endif
+        if (hasAction)
+        {
+          a[i] = refEdge.ActionV; // The header now holds the index of the edge block instead
+        }
         if (GatheredChildStats.GATHER_UNCERTAINTY)
         {
           // N.B. UP is filled here as well. It never was before, so the (disabled) consumer
@@ -1575,11 +1567,12 @@ public unsafe partial class Graph : IDisposable
       }
       else
       {
-        p[i] = (childEdgeHeaders[i].P);
+        p[i] = childEdgeHeaders[i].PAsFloat;
         n[i] = 0;
-#if ACTION_ENABLED
-        a[i] = (float)childEdgeHeaders[i].ActionV;
-#endif
+        if (hasAction)
+        {
+          a[i] = childEdgeHeaders[i].ActionV;
+        }
         if (GatheredChildStats.GATHER_UNCERTAINTY)
         {
           uv[i] = 0;
@@ -1829,20 +1822,12 @@ public unsafe partial class Graph : IDisposable
         {
           if (!child.IsExpanded)
           {
-#if ACTION_ENABLED
             Console.WriteLine($"    {(isWhite ? child.Move.Flipped : child.Move)}  P={child.P,5:F3}  AV={child.ActionV,5:F3}  AU={child.ActionU,5:F3}");
-#else
-            Console.WriteLine($"    {(isWhite ? child.Move.Flipped : child.Move)}  P={child.P,5:F3}");
-#endif
           }
           else
           {
             GEdge childEdge = node.ChildEdgeAtIndex(childIndex);
-#if ACTION_ENABLED
             Console.WriteLine($"  --> {childEdge.ChildNodeIndex.Index}  {(isWhite ? childEdge.Move.Flipped : childEdge.Move)}  P={childEdge.P,5:F3}  AV={childEdge.ActionV,5:F3}  AU={childEdge.ActionU,5:F3}");
-#else
-            Console.WriteLine($"  --> {childEdge.ChildNodeIndex.Index}  {(isWhite ? childEdge.Move.Flipped : childEdge.Move)}  P={childEdge.P,5:F3}");
-#endif
             // TODO: dump full properties on edge
           }
 

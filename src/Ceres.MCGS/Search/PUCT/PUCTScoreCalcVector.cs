@@ -396,9 +396,6 @@ This changes selection behavior even when ACTION_ENABLED is not defined and adds
     Span<float> p = childStats.P.Span;
     Span<float> w = childStats.W.Span;
     Span<float> n = childStats.N.Span;
-#if ACTION_ENABLED
-    Span<float> a = childStats.A.Span;
-#endif
     Span<float> nInFlight = childStats.NInFlightAdjusted.Span;
 
     int blockCount = 0;
@@ -410,9 +407,6 @@ This changes selection behavior even when ACTION_ENABLED is not defined and adds
       Vector<float> vW = new(w[startOffset..]);
       Vector<float> vN = new(n[startOffset..]);
       Vector<float> vP = new(p[startOffset..]);
-#if ACTION_ENABLED
-      Vector<float> vA = new Vector<float>(a[startOffset..]);
-#endif
       Vector<float> vQWhenNoChildren;
       if (qWhenNoChildrenPerChild != null)
       {
@@ -443,9 +437,6 @@ This changes selection behavior even when ACTION_ENABLED is not defined and adds
       {
         // Stock path: byte-identical kernel when the Q-uncertainty methods are inactive.
         vScore = ComputeScoresSIMD(vW, vN, vP,
-#if ACTION_ENABLED
-                                   vA,
-#endif
                                    virtualLossMultiplierF, cpuctSqrtParentNF, uctDenominatorPower,
                                    vQWhenNoChildren, vNInFlight);
       }
@@ -458,9 +449,6 @@ This changes selection behavior even when ACTION_ENABLED is not defined and adds
         Vector<float> vUMult = quncUMultiplier != null
             ? new Vector<float>(quncUMultiplier.AsSpan(startOffset)) : Vector<float>.One;
         vScore = ComputeScoresSIMDQUnc(vW, vN, vP,
-#if ACTION_ENABLED
-                                       vA,
-#endif
                                        virtualLossMultiplierF, cpuctSqrtParentNF, uctDenominatorPower,
                                        vQWhenNoChildren, vNInFlight, vUMult, vBonus);
       }
@@ -618,9 +606,6 @@ This changes selection behavior even when ACTION_ENABLED is not defined and adds
   /// </remarks>
   [MethodImpl(MethodImplOptions.AggressiveInlining)]
   private static Vector<float> ComputeScoresSIMD(Vector<float> vW, Vector<float> vN, Vector<float> vP,
-#if ACTION_ENABLED
-                                                 Vector<float> vA,
-#endif
                                                  float virtualLossMultiplier,
                                                  float cpuctSqrtParentN, double uctDenominatorPower,
                                                  Vector<float> vQWhenNoChildren, Vector<float> vNInFlight)
@@ -676,9 +661,6 @@ This changes selection behavior even when ACTION_ENABLED is not defined and adds
   /// </summary>
   [MethodImpl(MethodImplOptions.AggressiveInlining)]
   private static Vector<float> ComputeScoresSIMDQUnc(Vector<float> vW, Vector<float> vN, Vector<float> vP,
-#if ACTION_ENABLED
-                                                      Vector<float> vA,
-#endif
                                                       float virtualLossMultiplier,
                                                       float cpuctSqrtParentN, double uctDenominatorPower,
                                                       Vector<float> vQWhenNoChildren, Vector<float> vNInFlight,

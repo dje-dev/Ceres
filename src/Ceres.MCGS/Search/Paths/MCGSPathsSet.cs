@@ -76,10 +76,12 @@ public partial class MCGSPathsSet : IDisposable
 
   /// <summary>
   /// Maximum number of NN evaluation paths allowed in this batch (int.MaxValue when unarmed).
-  /// Armed only during the second "fill to evaluator capacity" selection pass so that the
-  /// fill cannot (materially) overshoot the evaluator's padded batch capacity, which would
+  /// Armed if the batch should have a size with which the evaluator is efficient
+  /// (ParamsSearchExecution.NNBatchSizeFitToEvaluator), because positions beyond it would
   /// spill into an additional engine launch. Checked via NNEvalBudgetExhausted in
   /// MCGSSelect.CapacityAbortNeeded (further descents are aborted once the budget is reached).
+  /// The check precedes the addition of positions and several threads select concurrently,
+  /// therefore a few more positions than the limit are possible.
   /// </summary>
   internal int NNEvalSlotLimit = int.MaxValue;
 

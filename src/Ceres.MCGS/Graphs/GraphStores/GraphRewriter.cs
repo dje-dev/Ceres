@@ -1541,12 +1541,14 @@ public static unsafe class GraphRewriter
           {
             // Selective pruning: child was below edge-N threshold.
             // Void the edge; Phase 4b will compact holes afterward.
-            // Preserve P and Move so Phase 4b can revert header to unexpanded state.
+            // Preserve P, Move and ActionV so Phase 4b can revert header to unexpanded state.
             FP16 savedP = blockSpan[e].P;
             EncodedMove savedMove = blockSpan[e].Move;
+            float savedActionV = blockSpan[e].ActionV;
             blockSpan[e] = default;
             blockSpan[e].P = savedP;
             blockSpan[e].Move = savedMove;
+            blockSpan[e].ActionV = savedActionV;
             continue;
           }
           Debug.Assert(newChildIdx > 0, $"Child node {oldChildIdx} of reachable parent must itself be reachable");
@@ -1717,15 +1719,9 @@ public static unsafe class GraphRewriter
         }
         else
         {
-          // Voided edge: recover P and Move from edge body (preserved by Phase 4),
-          // and ActionV/ActionU from header (offsets 4-7, not overlapped by edgeBlockIndex).
-#if ACTION_ENABLED
+          // Voided edge: recover P, Move and ActionV from edge body (preserved by Phase 4).
           revertedHeaders[revertedCount] = new GEdgeHeaderStruct(blockSpan[offsetInBlock].Move,
-            blockSpan[offsetInBlock].P, headers[i].ActionV, headers[i].ActionU);
-#else
-          revertedHeaders[revertedCount] = new GEdgeHeaderStruct(blockSpan[offsetInBlock].Move,
-            blockSpan[offsetInBlock].P, FP16.NaN, FP16.NaN);
-#endif
+            blockSpan[offsetInBlock].P, blockSpan[offsetInBlock].ActionV, FP16.NaN);
           revertedCount++;
         }
       }

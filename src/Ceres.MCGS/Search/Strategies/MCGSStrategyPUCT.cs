@@ -409,9 +409,7 @@ public sealed class MCGSStrategyPUCT : MCGSSelectBackupStrategyBase
     {
       moveStrs[i] = moveInfosSpan[i].Move.ToString();
       policies[i] = moveInfosSpan[i].P;
-#if ACTION_ENABLED
       actionVValues[i] = moveInfosSpan[i].ActionV;
-#endif
       actionHeadScores[i] = scores[i];
       baselineScoresArray[i] = baselineScores.IsEmpty ? double.NaN : baselineScores[i];
       actualVArray[i] = actualV.IsEmpty ? double.NaN : actualV[i];
@@ -428,10 +426,8 @@ public sealed class MCGSStrategyPUCT : MCGSSelectBackupStrategyBase
     Console.WriteLine($"=== Action Head Resort (n={n}, V={nodeV:0.00}, UV={nodeUV:0.00}, UP={nodeUP:0.00}) {fen} ===");
     Console.WriteLine(FormatRow("Moves:", i => moveStrs[i].PadLeft(6)));
     Console.WriteLine(FormatRow("Policy:", i => (100 * policies[i]).ToString("0.0").PadLeft(5) + "%"));
-#if ACTION_ENABLED
     Console.WriteLine(FormatRow("V       :", i => actualVArray[i].ToString("0.00").PadLeft(6)));
     Console.WriteLine(FormatRow("Action V:", i => actionVValues[i].ToString("0.00").PadLeft(6)));
-#endif
     if (!baselineScores.IsEmpty)
     {
       Console.WriteLine(FormatRow("Scores (baseline):", i => baselineScoresArray[i].ToString("0.00").PadLeft(6)));

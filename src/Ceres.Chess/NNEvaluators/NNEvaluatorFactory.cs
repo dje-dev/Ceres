@@ -29,6 +29,7 @@ using Ceres.Chess.NNEvaluators.CUDA;
 using Ceres.Chess.NNEvaluators.Defs;
 using Ceres.Chess.NNEvaluators.Fry;
 using Ceres.Chess.NNEvaluators.LC0EX;
+using Ceres.Chess.NNEvaluators.CNET;
 using Ceres.Chess.NNEvaluators.TensorRT;
 using Ceres.Chess.NNEvaluators.Remote;
 using Ceres.Chess.NNFiles;
@@ -349,11 +350,17 @@ namespace Ceres.Chess.NNEvaluators
           string[] CERES_ENGINE_TYPES = { "CUDA", "CUDA16", "CUDA32",
                                           "TENSORRTNATIVE",
                                           "TENSORRT", "TENSORRT16", "TENSORRT32",
-                                          "TORCHSCRIPT"};
+                                          "TORCHSCRIPT", NNEvaluatorCNET.ENGINE_TYPE};
           if (deviceDef.OverrideEngineType != null && !CERES_ENGINE_TYPES.Contains(deviceDef.OverrideEngineType.ToUpper()))
           {
             throw new Exception($"Ceres engine type not specified or invalid: {deviceDef.OverrideEngineType}."
               + System.Environment.NewLine + "Valid types: " + string.Join(", ", CERES_ENGINE_TYPES));
+          }
+
+          if (NNEvaluatorCNET.ENGINE_TYPE.Equals(deviceDef.OverrideEngineType, StringComparison.OrdinalIgnoreCase))
+          {
+            // Kernels of its own instead of TensorRT, from a .cnet file with the name of the net.
+            return BuildCNET(netDef.NetworkID, [deviceDef.DeviceIndex], null, optionsDict, optionsEvaluator);
           }
 
           bool isTorchscipt = deviceDef.OverrideEngineType?.Contains("TORCHSCRIPT", StringComparison.OrdinalIgnoreCase) == true;
@@ -684,6 +691,18 @@ namespace Ceres.Chess.NNEvaluators
     }
 
 
+    static NNEvaluator BuildCNET(string netID, int[] deviceIndices, double[] fractions, Dictionary<string, string> optionsDict, NNEvaluatorOptions options)
+    {
+      NNEvaluatorOptionsCeres optionsCNET = (options as NNEvaluatorOptionsCeres) ?? new NNEvaluatorOptionsCeres();
+      optionsCNET = optionsCNET.OptionsWithOptionsDictApplied(optionsDict) as NNEvaluatorOptionsCeres;
+      if (optionsCNET.HeadOverrides != null)
+      {
+        throw new NotImplementedException("The CNET evaluator does not support head overrides.");
+      }
+      return NNEvaluatorCNET.BuildEvaluator(netID, deviceIndices, optionsCNET, fractions);
+    }
+
+
     static NNEvaluator BuildDeviceCombo(NNEvaluatorDef def, NNEvaluator referenceEvaluator,
                                         Dictionary<string, string> options)
     {
@@ -963,6 +982,14 @@ namespace Ceres.Chess.NNEvaluators
           {
             def.Options = new NNEvaluatorOptionsCeres().OptionsWithOptionsDictApplied(options);
             return NNEvaluatorTensorRT.FromDefinition(def, def.Options, def.DeviceIndices);
+          }
+
+          // The same for the engine without TensorRT.
+          bool allCNET = def.Devices.All(d => NNEvaluatorCNET.ENGINE_TYPE.Equals(d.Device.OverrideEngineType, StringComparison.OrdinalIgnoreCase));
+          if (allCNET && allNetsMatch && !anyRemote && def.Nets[0].Net.Type == NNEvaluatorType.Ceres)
+          {
+            bool equalFractions = def.Devices.All(d => d.Fraction == def.Devices[0].Fraction);
+            return BuildCNET(def.Nets[0].Net.NetworkID, def.DeviceIndices, equalFractions ? null : def.Devices.Select(d => (double)d.Fraction).ToArray(), options, def.Options);
           }
         }
 

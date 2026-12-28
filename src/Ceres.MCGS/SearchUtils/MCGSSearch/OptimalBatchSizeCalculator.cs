@@ -66,16 +66,7 @@ public static class OptimalBatchSizeCalculator
       return OverrideBatchSizeFunc(currentGraphSize, maxBatchSize);
     }
 
-    // Cap maximum batch size based on network file size and device count.
-    // Try to keep batch size small (for better selection quality)
-    // but allow larger for smaller nets or more devices where this improves backend eps significantly
-    const long NET_FILE_SIZE_THRESHOLD_BIG = 100_000_000;
-    const int BATCH_SIZE_BIG = 768;
-    const int BATCH_SIZE_MAX_DEFAULT = 512;
-    const int BATCH_SIZE_INCREMENT_PER_DEVICE = 128;  
-    int baseMax = (netFileSizeBytes > 0 && netFileSizeBytes <= NET_FILE_SIZE_THRESHOLD_BIG) ? BATCH_SIZE_BIG : BATCH_SIZE_MAX_DEFAULT;
-    int deviceCount = numDevicesInEvaluator > 0 ? numDevicesInEvaluator : 1;
-    maxBatchSize = Math.Min(maxBatchSize, baseMax + BATCH_SIZE_INCREMENT_PER_DEVICE * (deviceCount - 1));
+    maxBatchSize = MaxBatchSizeForNet(maxBatchSize, numDevicesInEvaluator, netFileSizeBytes);
     
     // Use batch size of 1 for extremely small searches.
     if (estimatedTotalSearchNodes < 10)
@@ -119,5 +110,27 @@ public static class OptimalBatchSizeCalculator
     value = (int)(batchSizeMultiplier * Math.Min(EXTRA_MULTPLIER * value, (int)(MAX_FRACTION * currentGraphSize)));
 
     return Math.Clamp(value, 1, maxBatchSize);    
+  }
+
+
+  /// <summary>
+  /// Returns the maximum batch size based on network file size and device count.
+  /// Tries to keep batch size small (for better selection quality)
+  /// but allows larger for smaller nets or more devices where this improves backend eps significantly.
+  /// </summary>
+  /// <param name="maxBatchSize">Limit which holds in any case.</param>
+  /// <param name="numDevicesInEvaluator">Number of compute devices the evaluator spans.</param>
+  /// <param name="netFileSizeBytes">Size in bytes of the network file (&lt;= 0 if unknown).</param>
+  public static int MaxBatchSizeForNet(int maxBatchSize, int numDevicesInEvaluator, long netFileSizeBytes)
+  {
+    const long NET_FILE_SIZE_THRESHOLD_BIG = 100_000_000;
+    const int BATCH_SIZE_BIG = 768;
+    const int BATCH_SIZE_MAX_DEFAULT = 512;
+    const int BATCH_SIZE_INCREMENT_PER_DEVICE = 128;
+
+    bool isSmallNet = netFileSizeBytes > 0 && netFileSizeBytes <= NET_FILE_SIZE_THRESHOLD_BIG;
+    int baseMax = isSmallNet ? BATCH_SIZE_BIG : BATCH_SIZE_MAX_DEFAULT;
+    int deviceCount = numDevicesInEvaluator > 0 ? numDevicesInEvaluator : 1;
+    return Math.Min(maxBatchSize, baseMax + BATCH_SIZE_INCREMENT_PER_DEVICE * (deviceCount - 1));
   }
 }

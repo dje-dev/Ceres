@@ -325,6 +325,23 @@ namespace Ceres.Chess.NNEvaluators
     public virtual int PaddedBatchCapacity(int numPositions) => numPositions;
 
     /// <summary>
+    /// Returns the number of positions near the specified one with which the evaluator is most efficient,
+    /// or 0 if it does not prefer particular sizes. The search uses it to choose the size of its batches
+    /// (see ParamsSearchExecution.NNBatchSizeFitToEvaluator).
+    /// Default implementation fills the padding (see PaddedBatchCapacity), if there is any.
+    /// </summary>
+    /// <param name="numPositions">number of positions the batch would have otherwise</param>
+    /// <param name="maxPositions">largest acceptable number of positions</param>
+    public virtual int EfficientBatchSize(int numPositions, int maxPositions)
+    {
+      int capacity = PaddedBatchCapacity(numPositions);
+
+      // Padding exists if one position less would occupy (at least) the same number of slots.
+      bool hasPadding = capacity > 1 && PaddedBatchCapacity(capacity - 1) >= capacity;
+      return hasPadding && capacity <= maxPositions ? capacity : 0;
+    }
+
+    /// <summary>
     /// When true and playing using SearchLimit of BestValueMove, engine using this evaluator 
     /// will slightly adjust evaluation when repetitions are nonzero to prefer repetitions/draws
     /// when seemingly losing and disfavor when seemingly winning.

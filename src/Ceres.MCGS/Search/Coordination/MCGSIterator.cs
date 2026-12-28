@@ -20,7 +20,6 @@ using System.IO;
 using System.Threading;
 using Ceres.Base.Threading;
 using Ceres.Base.DataTypes;
-using Ceres.Base.Math;
 using Ceres.Base.Misc;
 
 using Ceres.Chess;
@@ -348,6 +347,8 @@ public partial class MCGSIterator : IDisposable
           LogWrite(()=> $"Starting batch {batchSequenceNum} with size {batchSize}, rootN={Engine.SearchRootNode.N}, inFlight={Engine.numVisitsInFlight}");
         }
 
+        batchSize = NumVisitsToFitEvaluator(batchSize, hardMaxRootN - Engine.SearchRootNode.N - Engine.numVisitsInFlight);
+
         Interlocked.Add(ref Engine.numVisitsInFlight, batchSize);
 
         int startN = Engine.SearchRootNode.N;
@@ -362,7 +363,7 @@ public partial class MCGSIterator : IDisposable
         {
           // Always undo the in-flight reservation (the retry exit below used to leak it, which
           // under-sizes the other iterator's batches for the rest of the search).
-          Interlocked.Add(ref Engine.numVisitsInFlight, -batchSize);
+          Interlocked.Add(ref Engine.numVisitsInFlight, -batchSize - numVisitsToppedUp);
         }
 
         if (numVisitsAdded == 0)
@@ -412,6 +413,10 @@ public partial class MCGSIterator : IDisposable
 
     PathsSet.Reset();
     ResetPaths();
+    if (nnTargetThisBatch > 0)
+    {
+      PathsSet.NNEvalSlotLimit = nnLimitThisBatch;
+    }
 
     // N.B. No need to clear underlying memory here
     //      because we take care that all fields are initialized 
@@ -423,7 +428,7 @@ public partial class MCGSIterator : IDisposable
    // The select and backup phases will both adjust their behavior based on this.
    BackupMode = Engine.Backup.BackupModeToUse();
 
-   // The Cold Posterior Backup (off by default) fades out in long searches.
+   // The Cold Posterior Backup can fade out in long searches (ParamsSearch.ColdPosteriorFadeStartN).
    Engine.ColdPosteriorStrength = Manager.ParamsSearch.ColdPosteriorStrength(Engine.SearchRootNode.N);
 
     // STEP1 : Descend graph selecting children to build paths.
@@ -436,9 +441,14 @@ public partial class MCGSIterator : IDisposable
 
     RunSelectionPhase(batchSize);
 
-    UpdateNNYieldEstimate(batchSize);
-
-    PossiblyRunSecondSelectionForNNBatchSizePadding(batchSize, hardMaxRootN);
+    if (nnTargetThisBatch > 0)
+    {
+      TopUpToFitEvaluator(batchSize, hardMaxRootN);
+    }
+    else
+    {
+      UpdateNNYieldEstimate(batchSize);
+    }
 
     if (ENABLE_LOGGING)
     {
@@ -826,61 +836,132 @@ public partial class MCGSIterator : IDisposable
 
 
   /// <summary>
-  /// Possibly runs another selection pass thru the graph to select more leafs
-  /// if first-pass count of paths requiring NN evaluation is far from optimal alignment boundary
-  /// (and certain other conditions are satisfied).
+  /// Number of NN positions the batch in progress should have to fit the evaluator, or 0 if any number
+  /// will do.
   /// </summary>
-  /// <param name="batchSize"></param>
-  /// <param name="hardMaxRootN"></param>
-  private void PossiblyRunSecondSelectionForNNBatchSizePadding(int batchSize, int hardMaxRootN)
+  int nnTargetThisBatch;
+
+  /// <summary>
+  /// Number of NN positions at which selection is stopped: nnTargetThisBatch minus nnLimitMargin.
+  /// </summary>
+  int nnLimitThisBatch;
+
+  /// <summary>
+  /// How many positions before the target selection is stopped. A few more positions follow after the
+  /// limit is reached (see MCGSPathsSet.NNEvalSlotLimit), how many depends on hardware and position. The
+  /// margin is learned from the batches: a position beyond the target costs another launch of the engine,
+  /// one missing costs little.
+  /// </summary>
+  float nnLimitMargin = 4;
+
+  /// <summary>
+  /// Number of visits the second selection pass of the batch in progress has requested (part of
+  /// Engine.numVisitsInFlight).
+  /// </summary>
+  int numVisitsToppedUp;
+
+  /// <summary>
+  /// Largest number of visits of the batch in progress if it is fitted to the evaluator, both selection
+  /// passes together.
+  /// </summary>
+  int maxVisitsThisBatch;
+
+  /// <summary>
+  /// A batch with at least this fraction of the wanted NN positions is full enough.
+  /// </summary>
+  const float ACCEPTABLE_FILL = 0.92f;
+
+  /// <summary>
+  /// With ParamsSearchExecution.NNBatchSizeFitToEvaluator: chooses the number of NN positions for the
+  /// next batch (nnTargetThisBatch) and returns the number of visits likely to yield it. Otherwise
+  /// returns batchSize.
+  /// </summary>
+  /// <param name="batchSize">number of visits by the usual rules</param>
+  /// <param name="numVisitsRemaining">visits left until the limit of the search</param>
+  private int NumVisitsToFitEvaluator(int batchSize, int numVisitsRemaining)
   {
-    if (Manager.ParamsSearch.Execution.NNBatchSizeFillToEvaluatorCapacity
-     && PossiblyRunSecondSelectionToFillEvaluatorCapacity(batchSize, hardMaxRootN))
+    nnTargetThisBatch = 0;
+    numVisitsToppedUp = 0;
+
+    ParamsSearchExecution execution = Manager.ParamsSearch.Execution;
+    if (!execution.NNBatchSizeFitToEvaluator)
     {
-      return;
+      return batchSize;
     }
 
-    int nnBatchSizeAlignmentTarget = Manager.ParamsSearch.Execution.NNBatchSizeAlignmentTarget;
+    int numExpected = (int)(batchSize * emaNNYieldPerVisit);
 
-    if (nnBatchSizeAlignmentTarget > 0)
+    // Large batches reduce the quality of selection. Therefore a fitted batch may only be slightly larger
+    // than the usual maximum for this net and number of devices.
+    const float MAX_EXCESS = 1.2f;
+    maxVisitsThisBatch = Math.Min(execution.MaxBatchSize, (int)(MAX_EXCESS * Engine.MaxBatchSizeForNet));
+
+    // Not more than a tenth of the visits so far (as in OptimalBatchSizeCalculator).
+    int maxVisits = Math.Min(numVisitsRemaining, Engine.SearchRootNode.N / 10);
+
+    // Ask for slightly more visits than needed on average; NNEvalSlotLimit prevents that the batch
+    // becomes too large. At the largest number of visits it is sufficient if the batch is full enough.
+    const float OVERSIZE = 1.06f;
+    int maxPositions = (int)(emaNNYieldPerVisit * MathF.Min(maxVisits / OVERSIZE, maxVisitsThisBatch / ACCEPTABLE_FILL));
+    maxVisits = Math.Min(maxVisits, maxVisitsThisBatch);
+    int target = EvaluatorNN.Evaluator.EfficientBatchSize(numExpected, maxPositions);
+    if (target > 0)
     {
-      int rootN = Engine.SearchRootNode.N;
-      int positionsBeforeHardBatchLimit = hardMaxRootN - (rootN + batchSize + Engine.numVisitsInFlight);
+      const float MAX_MARGIN_FRACTION = 0.04f; // (so that small batches remain (nearly) full)
+      nnTargetThisBatch = target;
+      nnLimitThisBatch = target - (int)MathF.Round(MathF.Min(nnLimitMargin, MAX_MARGIN_FRACTION * target));
+      return Math.Min(maxVisits, (int)(OVERSIZE * target / emaNNYieldPerVisit));
+    }
 
-      // Scale down for small N
-      if (rootN < 50)
-      {
-        nnBatchSizeAlignmentTarget /= 4;
-      }
-      else if (rootN < 100)
-      {
-        nnBatchSizeAlignmentTarget /= 2;
-      }
+    return batchSize;
+  }
 
-      if (rootN < nnBatchSizeAlignmentTarget * 8 // graph not large relative to possible alignment
-       || nnBatchSizeAlignmentTarget == 0        // feature not enabled
-       || IsApproachingMaxPathCapacity)          // avoid overflowing batch
-      {
-        return;
-      }
 
-      if (nnBatchSizeAlignmentTarget > 0)
-      {
-        int numNNPaths = PathsSet.NNPaths.Count;
-        int numNNPathsBeyondPriorAlignmentPoint = numNNPaths % nnBatchSizeAlignmentTarget;
+  /// <summary>
+  /// After the selection for a batch with a target (nnTargetThisBatch): selects once more if clearly
+  /// fewer positions were found, and updates what is learned from the batches (yield and nnLimitMargin).
+  /// </summary>
+  /// <param name="numVisitsRequested">visits requested in the first pass</param>
+  /// <param name="hardMaxRootN">limit of the search</param>
+  private void TopUpToFitEvaluator(int numVisitsRequested, int hardMaxRootN)
+  {
+    int numFound = PathsSet.NNPaths.Count;
+    if (numFound >= nnLimitThisBatch)
+    {
+      // The yield is at least this, how much higher is unknown.
+      emaNNYieldPerVisit = MathF.Min(1, emaNNYieldPerVisit * 1.02f);
+    }
+    else
+    {
+      UpdateNNYieldEstimate(numVisitsRequested);
 
-        if (numNNPaths < 196 // already large batches won't benefit much from padding (and expensive to RunSelectionPhase)
-         && numNNPathsBeyondPriorAlignmentPoint != 0 // not already aligned
-         && numNNPathsBeyondPriorAlignmentPoint <= (nnBatchSizeAlignmentTarget / 2)// not already half the way to next alignment point
-         && rootN > nnBatchSizeAlignmentTarget * 5 // graph size large relative to possible increment in batch size 
-         && numAllocatedPaths.Value < Engine.Manager.ParamsSearch.Execution.MaxBatchSize - nnBatchSizeAlignmentTarget * 2) // not close to max batch size
+      if (numFound < ACCEPTABLE_FILL * nnTargetThisBatch && !IsApproachingMaxPathCapacity)
+      {
+        int numVisitsRemaining = hardMaxRootN - Engine.SearchRootNode.N - Engine.numVisitsInFlight;
+        int numVisits = Math.Min((int)((nnTargetThisBatch - numFound) / emaNNYieldPerVisit),
+                                 Math.Min(numVisitsRemaining, maxVisitsThisBatch - numAllocatedPaths.Value));
+        if (numVisits > 0)
         {
-          int numFiller = (int)MathUtils.RoundedUp(numNNPaths, nnBatchSizeAlignmentTarget) - numNNPaths;
-          numFiller = numFiller + numFiller / 3; // take a chance of over-requesting because typically some significant fraction of selected will be non-NN paths
-          int newBatchSizeTarget = numAllocatedPaths.Value + numFiller;
-          RunSelectionPhase(newBatchSizeTarget);
+          // Reserve them, so that the other iterator does not plan with the same visits.
+          numVisitsToppedUp = numVisits;
+          Interlocked.Add(ref Engine.numVisitsInFlight, numVisits);
+          RunSelectionPhase(PathsSet.Paths.Count + numVisits);
         }
       }
+    }
+
+    // About one batch in 50 is too large when the margin has settled.
+    const float MARGIN_INCREASE = 2;
+    const float MARGIN_DECREASE = MARGIN_INCREASE / 50;
+    const float MAX_MARGIN = 16;
+    numFound = PathsSet.NNPaths.Count;
+    if (numFound > nnTargetThisBatch)
+    {
+      nnLimitMargin = MathF.Min(MAX_MARGIN, nnLimitMargin + MARGIN_INCREASE);
+    }
+    else if (numFound >= nnLimitThisBatch)
+    {
+      nnLimitMargin = MathF.Max(0, nnLimitMargin - MARGIN_DECREASE);
     }
   }
 
@@ -888,7 +969,7 @@ public partial class MCGSIterator : IDisposable
   /// <summary>
   /// Exponential moving average of the fraction of requested visits which result in a
   /// path requiring NN evaluation (the remainder end in transpositions, terminals,
-  /// collisions etc.). Used to oversize the fill-to-capacity selection pass.
+  /// collisions etc.). Used by NumVisitsToFitEvaluator and TopUpToFitEvaluator.
   /// </summary>
   float emaNNYieldPerVisit = 1.0f;
 
@@ -906,93 +987,6 @@ public partial class MCGSIterator : IDisposable
       float yield = Math.Clamp((float)PathsSet.NNPaths.Count / numVisitsRequested, 0.05f, 1.0f);
       emaNNYieldPerVisit = (1.0f - EMA_ALPHA) * emaNNYieldPerVisit + EMA_ALPHA * yield;
     }
-  }
-
-
-  /// <summary>
-  /// Possibly runs another selection pass thru the graph to top up the batch so the
-  /// number of positions sent to the NN evaluator fills the evaluator's padded batch
-  /// capacity (see NNEvaluator.PaddedBatchCapacity). The padding slots are computed by
-  /// the device regardless, so filling them with real positions is (nearly) free.
-  ///
-  /// Because some of the requested visits will not yield an NN evaluation (transpositions,
-  /// terminals, collisions), the request is oversized by the tracked NN yield ratio
-  /// (slightly conservatively). Overshoot beyond the evaluator capacity is prevented by
-  /// arming PathsSet.NNEvalSlotLimit: once the budget is reached, further descents
-  /// are aborted (in MCGSSelect.CapacityAbortNeeded) before any new node is expanded.
-  ///
-  /// Returns true if this method handled the batch (fill performed or not needed),
-  /// or false if the evaluator reported no padding (so the caller may fall back to
-  /// the divisor-based alignment logic).
-  /// </summary>
-  /// <param name="batchSize"></param>
-  /// <param name="hardMaxRootN"></param>
-  private bool PossiblyRunSecondSelectionToFillEvaluatorCapacity(int batchSize, int hardMaxRootN)
-  {
-    int numNNPaths = PathsSet.NNPaths.Count;
-    if (numNNPaths == 0 || IsApproachingMaxPathCapacity)
-    {
-      return true;
-    }
-
-    int capacity = EvaluatorNN.Evaluator.PaddedBatchCapacity(numNNPaths);
-    int numFiller = capacity - numNNPaths;
-    if (numFiller <= 0)
-    {
-      // Either already exactly at capacity or evaluator does not report padding.
-      return false;
-    }
-
-    int rootN = Engine.SearchRootNode.N;
-
-    // Quality guard: only fill when the tree is large relative to the filled batch
-    // (otherwise the extra visits would degrade selection quality via collisions).
-    if (rootN < 100 * capacity)
-    {
-      return true;
-    }
-
-    // Don't bother if the absolute number of filler positions is small
-    const int MIN_FILLER_FOR_EXTRA_SELECTION_PASS = 8;
-    if (numFiller < MIN_FILLER_FOR_EXTRA_SELECTION_PASS)
-    {
-      return true;
-    } 
-
-    // Oversize the request to compensate for visits which will not yield an NN evaluation,
-    // slightly conservatively (favor a small undershoot over overshoot).
-    const float OVERSIZE_CONSERVATISM = 0.75f;
-    const float MAX_OVERSIZE_MULTIPLIER = 2.5f;
-    float multiplier = Math.Clamp(OVERSIZE_CONSERVATISM / emaNNYieldPerVisit, 1.0f, MAX_OVERSIZE_MULTIPLIER);
-    int numVisitsToRequest = (int)(numFiller * multiplier);
-
-    // Respect the remaining node budget of the search.
-    int positionsBeforeHardBatchLimit = hardMaxRootN - (rootN + batchSize + Engine.numVisitsInFlight);
-    numVisitsToRequest = Math.Min(numVisitsToRequest, positionsBeforeHardBatchLimit);
-
-    // Respect maximum batch size (in terms of allocated paths).
-    numVisitsToRequest = Math.Min(numVisitsToRequest, Engine.Manager.ParamsSearch.Execution.MaxBatchSize - numAllocatedPaths.Value);
-
-    if (numVisitsToRequest <= 0)
-    {
-      return true;
-    }
-
-    //Console.WriteLine(rootN + " " + batchSize + " " + numVisitsToRequest + " " + emaNNYieldPerVisit);
-
-    // Arm the NN slot budget so the oversized request cannot overshoot the capacity
-    // (descents are aborted once NNPaths reaches the limit), then run the fill pass.
-    PathsSet.NNEvalSlotLimit = capacity;
-    try
-    {
-      RunSelectionPhase(numAllocatedPaths.Value + numVisitsToRequest);
-    }
-    finally
-    {
-      PathsSet.NNEvalSlotLimit = int.MaxValue;
-    }
-
-    return true;
   }
 
 

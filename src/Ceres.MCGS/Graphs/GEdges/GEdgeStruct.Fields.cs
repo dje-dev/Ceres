@@ -19,6 +19,7 @@ using System.Runtime.InteropServices;
 using Ceres.Base.DataType;
 using Ceres.Base.DataTypes;
 using Ceres.Chess.EncodedPositions.Basic;
+using Ceres.MCGS.Graphs.GEdgeHeaders;
 using Ceres.MCGS.Graphs.GNodes;
 using Ceres.MCGS.Utils;
 
@@ -85,6 +86,7 @@ public struct GEdgeStruct
     None = 0,
     IsStale = 1,
     ChildNodeHasDrawKnownToExist = 2
+    // The upper 6 bits hold the code of the action value, see ActionV.
   }
 
 
@@ -295,20 +297,25 @@ public struct GEdgeStruct
   #endregion
 
 
-  #region Dummy fields (currently no space for actual data; values live in edge headers)
+  #region Action head
 
   /// <summary>
-  /// Returns action head value estimate (no storage in edge struct; read from edge header instead).
+  /// Action head value (NaN if none), kept here once the move is expanded
+  /// because the edge header then holds the index of the edge block instead.
+  /// Stored in the upper bits of Flags with the rounding described at PolicyAndActionPacked.
   /// </summary>
-  public FP16 ActionV
+  public float ActionV
   {
-    readonly get => FP16.NaN;
-    set { }
+    readonly get => PolicyAndActionPacked.ActionValueFromCode((byte)Flags >> NUM_BITS_FLAGS);
+    set => Flags = (GEdgeFlags)(((byte)Flags & ((1 << NUM_BITS_FLAGS) - 1))
+                               | (PolicyAndActionPacked.CodeFromActionValue(value) << NUM_BITS_FLAGS));
   }
 
+  const int NUM_BITS_FLAGS = 8 - PolicyAndActionPacked.NUM_BITS_ACTION;
+
 
   /// <summary>
-  /// Returns action head uncertainty estimate (no storage in edge struct; read from edge header instead).
+  /// Returns action head uncertainty estimate (not stored, because no network provides it).
   /// </summary>
   public FP16 ActionU
   {

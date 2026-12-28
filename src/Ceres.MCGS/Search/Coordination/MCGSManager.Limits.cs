@@ -49,13 +49,25 @@ public partial class MCGSManager : IDisposable
       float elapsedTime = (float)ElapsedSecondsThisSearch;
       float remainingTime = SearchLimit.Value - elapsedTime;
 
-      // TODO: tune these based on hardware and network (EstimatedNPS)
-      return remainingTime switch
+      // The batches in flight must be finished when time is over, therefore the last ones are smaller.
+      // How long before the end depends on the time a batch takes; these values are for large nets.
+      float secondsSmall = 0.10f;
+      float secondsVerySmall = 0.05f;
+
+      // A fast evaluator finishes full batches in a few milliseconds: use the measured speed (two batches
+      // may be in flight).
+      const float MIN_SECONDS_FOR_ESTIMATE = 0.1f;
+      if (ParamsSearch.Execution.NNBatchSizeFitToEvaluator && elapsedTime > MIN_SECONDS_FOR_ESTIMATE && NumEvalsThisSearch > 0)
       {
-        < 0.05f => 96,
-        < 0.10f => 192,
-        _ => int.MaxValue
-      };
+        const int NUM_POSITIONS_IN_FLIGHT = 2 * 512;
+        float secondsInFlight = NUM_POSITIONS_IN_FLIGHT * elapsedTime / NumEvalsThisSearch;
+        secondsSmall = MathF.Min(secondsSmall, secondsInFlight);
+        secondsVerySmall = MathF.Min(secondsVerySmall, 0.5f * secondsInFlight);
+      }
+
+      return remainingTime < secondsVerySmall ? 96
+           : remainingTime < secondsSmall ? 192
+           : int.MaxValue;
     }
   }
 

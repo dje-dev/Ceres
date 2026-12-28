@@ -42,7 +42,7 @@ namespace Ceres.MCGS.Graphs.GNodes;
 ///
 /// Visit counts are not affected. Each node stores the mean weight per visit of everything below it. Q is always recomputed from
 /// all edges of the node (with the child values cached on the edges, as in the select phase), never incrementally.
-/// In long searches the Cold Posterior Backup fades out (ParamsSearch.ColdPosteriorFadeStartN).
+/// The Cold Posterior Backup can fade out in long searches (ParamsSearch.ColdPosteriorFadeStartN).
 /// </summary>
 public partial struct GNode
 {

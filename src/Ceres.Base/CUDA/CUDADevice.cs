@@ -81,6 +81,11 @@ namespace Ceres.Base.CUDA
     static ReaderWriterLockSlim graphCaptureRWLock = new(LockRecursionPolicy.SupportsRecursion);
     public ReaderWriterLockSlim GraphCaptureRWLock => graphCaptureRWLock;
 
+    /// <summary>
+    /// The same lock (there is one for the whole process), for code which works without a CUDADevice.
+    /// </summary>
+    public static ReaderWriterLockSlim ProcessGraphCaptureRWLock => graphCaptureRWLock;
+
 
     /// <summary>
     /// Object on which a lock should be taken during the time in which the CUDA context is being initialized.

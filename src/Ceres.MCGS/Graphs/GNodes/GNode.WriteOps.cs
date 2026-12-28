@@ -54,10 +54,8 @@ public readonly partial struct GNode : IComparable<GNode>, IEquatable<GNode>
         edge.N = nodeRef.N;
         edge.Q = 0;
 
-#if ACTION_ENABLED
         edge.ActionV = FP16.Zero;
         edge.ActionU = FP16.Zero;
-#endif
         edge.UncertaintyV = FP16.Zero;
         edge.UncertaintyP = FP16.Zero;
       }
@@ -104,11 +102,9 @@ public readonly partial struct GNode : IComparable<GNode>, IEquatable<GNode>
         {
           strategy.BackupToNode(parentEdge.ParentNode, 0, parentEdge.N * priorWContrib, priorDContrib, siblingBlendingInUse);
         }
-#if ACTION_ENABLED
 throw new NotImplementedException("If we restore this method, review code below. Also review sign of Q and lossP for correctness!");
         visitTo.ActionV = lossP;
         visitTo.ActionU = FP16.Zero;
-#endif
 
         parentEdge.UncertaintyV = FP16.Zero;
         parentEdge.UncertaintyP = FP16.Zero;

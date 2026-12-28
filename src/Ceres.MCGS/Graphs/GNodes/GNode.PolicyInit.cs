@@ -330,11 +330,7 @@ public readonly partial struct GNode : IComparable<GNode>, IEquatable<GNode>
   public void SetPolicy(float policySoftmax, float minPolicyProbability,
                         in MGPosition mgPos, MGMoveList moves,
                         in CompressedPolicyVector policyVector,
-#if ACTION_ENABLED
-                          bool hasAction,
-                          in CompressedActionVector actionVector,
-#endif
-
+                        bool hasAction, in CompressedActionVector actionVector,
                         bool returnedMovesAreInSameOrderAsMGMoveList)
   {
     // Create new move array which also includes unpacked associated policy vector probabilities
@@ -358,22 +354,10 @@ public readonly partial struct GNode : IComparable<GNode>, IEquatable<GNode>
       //        Span<MoveInfoStruct> children = GraphStore.MoveInfos.SpanAtIndex(thisRef.ChildInfo.ChildInfoStartIndex(GraphStore), thisRef.NumPolicyMoves);
       for (int i = 0; i < numUsedPolicyMoves; i++)
       {
-#if ACTION_ENABLED
-          FP16 actionV = FP16.NaN;
-          FP16 actionU = FP16.NaN;
-          if (hasAction)
-          {
-            actionV = (FP16)((float)actionVector[i].W - (float)actionVector[i].L);
-//            actionU = actionVector[i].U;
-          }
-#endif
+        float actionV = hasAction ? (float)actionVector[i].W - (float)actionVector[i].L : float.NaN;
         children[i].SetUnexpandedValues(ArrayUtils.GetItem(validLZMovesUsed, i),
-                                              ArrayUtils.GetItem(childrenProbabilites, i),
-#if ACTION_ENABLED
-                                                actionV, actionU);
-#else
-                                              FP16.NaN, FP16.NaN);
-#endif
+                                        ArrayUtils.GetItem(childrenProbabilites, i),
+                                        actionV, actionU: FP16.NaN);
       }
     }
   }
