@@ -703,8 +703,9 @@ public record ParamsSearch
   /// Measured at 1000 nodes per move against Stockfish 19: about +40 Elo (networks 256x10 and 512x15, share 0.5).
   /// In games of the 512x15 against itself: +39 +- 5 Elo with about 33,000 visits of the root (then still
   /// with fading), +23 +- 7 Elo with about 98,000 (without against with fading). In searches of 100,000 to
-  /// 30 million visits the value of the root is closer to Stockfish 19 than with the plain average (error
-  /// 14% to 23% smaller on random positions), therefore there is no fading by default.
+  /// about 3 million visits the value of the root agrees better with Stockfish 19 than with the plain average
+  /// (error 10% to 23% smaller after removing differences of scale). Beyond 5 million visits no difference
+  /// could be shown in either direction. Therefore there is no fading by default.
   /// Computing time: 1% to 5% more.
   /// </summary>
   public bool EnableColdPosteriorBackup = true;
