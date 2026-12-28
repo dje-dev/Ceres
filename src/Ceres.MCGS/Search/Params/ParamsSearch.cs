@@ -706,7 +706,8 @@ public record ParamsSearch
   /// about 3 million visits the value of the root agrees better with Stockfish 19 than with the plain average
   /// (error 10% to 23% smaller after removing differences of scale). Beyond 5 million visits no difference
   /// could be shown in either direction. Therefore there is no fading by default.
-  /// Computing time: 1% to 5% more.
+  /// Computing time (H100 NVL): at most 3% more with the 512x15 and the 768x30, nothing measurable
+  /// from 100,000 nodes on. 8% to 10% more with a very fast net (256x10): there the processor is the limit.
   /// </summary>
   public bool EnableColdPosteriorBackup = true;
 

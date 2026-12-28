@@ -183,5 +183,38 @@ namespace Ceres.Base.Misc.ONNX
       }
       return null;
     }
+
+
+    /// <summary>
+    /// Returns the value of a metadata key in a model file (or null if not found).
+    /// Reads only a few bytes, because the graph with its weights is a single field, which is skipped.
+    /// </summary>
+    /// <param name="fileName"></param>
+    /// <param name="key"></param>
+    /// <returns></returns>
+    public static string ReadMetadataValue(string fileName, string key)
+    {
+      using FileStream stream = File.OpenRead(fileName);
+      using BinaryReader reader = new(stream);
+      while (stream.Position < stream.Length)
+      {
+        // The fields of a model are either numbers or have their length in front.
+        uint tag = (uint)reader.Read7BitEncodedInt();
+        long numberOrLength = reader.Read7BitEncodedInt64();
+        if (WireFormat.GetTagFieldNumber(tag) == ModelProto.MetadataPropsFieldNumber)
+        {
+          StringStringEntryProto entry = StringStringEntryProto.Parser.ParseFrom(reader.ReadBytes((int)numberOrLength));
+          if (entry.Key == key)
+          {
+            return entry.Value;
+          }
+        }
+        else if (WireFormat.GetTagWireType(tag) == WireFormat.WireType.LengthDelimited)
+        {
+          stream.Position += numberOrLength;
+        }
+      }
+      return null;
+    }
   }
 }

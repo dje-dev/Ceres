@@ -17,12 +17,15 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text.Json;
+using Ceres.Base.Misc.ONNX;
 using Ceres.Chess.EncodedPositions;
 using Ceres.Chess.EncodedPositions.Basic;
 using Ceres.Chess.LC0.Batches;
 using Ceres.Chess.MoveGen;
 using Ceres.Chess.MoveGen.Converters;
 using Ceres.Chess.NetEvaluation.Batch;
+using Ceres.Chess.NNBackends.CNET;
 using Ceres.Chess.Positions;
 
 #endregion
@@ -77,6 +80,11 @@ public static class ActionTemperatureCalibrator
       (Type, string, DateTime, NNEvaluatorOptions) key = (evaluator.GetType(), netFileName, isKnownFile ? File.GetLastWriteTimeUtc(netFileName) : default, evaluator.Options);
       if (!isKnownFile || !temperatures.TryGetValue(key, out float temperature))
       {
+        if (isKnownFile && IsCalibratedByConverter(netFileName, evaluator.Options))
+        {
+          return temperatures[key] = 1.0f;
+        }
+
         List<Sample> samples = CollectSamples(evaluator);
         temperature = samples.Count == 0 ? 1.0f : (float)Math.Round(BestTemperature(samples), 2);
         Console.WriteLine($"Action head temperature {temperature:F2} for {Path.GetFileName(netFileName)} (automatic, option ACTTEMP overrides)");
@@ -88,6 +96,49 @@ public static class ActionTemperatureCalibrator
 
       return temperature;
     }
+  }
+
+
+  /// <summary>
+  /// If the converter of the net has already calibrated the action head for the value settings used here.
+  /// If so it has changed the weights, and the file has a note with these settings:
+  /// an ONNX file in its metadata, a .cnet file in its header.
+  /// </summary>
+  static bool IsCalibratedByConverter(string netFileName, NNEvaluatorOptions options)
+  {
+    try
+    {
+      string certificate = netFileName.EndsWith(CNETFile.EXTENSION, StringComparison.OrdinalIgnoreCase)
+                         ? new CNETFile(netFileName).ActionCalibration
+                         : ONNXHelpers.ReadMetadataValue(netFileName, "action_calibration");
+      if (certificate == null)
+      {
+        return false;
+      }
+
+      using JsonDocument document = JsonDocument.Parse(certificate);
+      float Certified(string name) => document.RootElement.GetProperty(name).GetSingle();
+      (float V1, float Fraction2, float V2) settings = (Certified("v1temp"), Certified("v2frac"), Certified("v2temp"));
+
+      // The converter knows no temperatures which depend on the uncertainty.
+      if (settings == (options.ValueHead1Temperature, options.FractionValueHead2, options.ValueHead2Temperature)
+       && options.Value1UncertaintyTemperatureScalingFactor == 0
+       && options.Value2UncertaintyTemperatureScalingFactor == 0)
+      {
+        Console.WriteLine($"Action head calibrated by the converter, {Certified("positions"):N0} positions");
+        return true;
+      }
+
+      Console.WriteLine($"Action head was calibrated by the converter for other value settings (V1TEMP={settings.V1}, "
+                      + $"V2FRAC={settings.Fraction2}, V2TEMP={settings.V2}, no scaling by uncertainty), therefore again:");
+    }
+    catch (Exception e)
+    {
+      // No reason not to use the net.
+      Console.WriteLine($"Cannot read from {Path.GetFileName(netFileName)} if its action head is calibrated: {e.Message}");
+    }
+
+    return false;
   }
 
 

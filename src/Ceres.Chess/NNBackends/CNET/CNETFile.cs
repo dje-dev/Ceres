@@ -75,6 +75,11 @@ namespace Ceres.Chess.NNBackends.CNET
     /// </summary>
     public readonly long NumParameters;
 
+    /// <summary>
+    /// Note that the converter calibrated the action head (see ActionTemperatureCalibrator), or null.
+    /// </summary>
+    public readonly string ActionCalibration;
+
     readonly long contentOffset;
     readonly string checksum;
     readonly Dictionary<string, CNETPlan> plans;
@@ -127,6 +132,7 @@ namespace Ceres.Chess.NNBackends.CNET
       Input = Tensor(root.GetProperty("input"));
       Outputs = root.GetProperty("outputs").EnumerateArray().Select(Tensor).ToArray();
       NumParameters = root.TryGetProperty("parameters", out JsonElement parameters) ? parameters.GetInt64() : 0;
+      ActionCalibration = root.TryGetProperty("action_calibration", out JsonElement calibration) ? calibration.ToString() : null;
       plans = root.GetProperty("plans").EnumerateObject().ToDictionary(p => p.Name, p => new CNETPlan(p.Value));
       architectures = root.GetProperty("architectures").EnumerateObject().ToDictionary(
         a => int.Parse(a.Name),
