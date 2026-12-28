@@ -55,7 +55,9 @@ namespace Ceres.APIExamples
   {
     const bool POOLED = false;
 
-    static int CONCURRENCY = POOLED ? 8 : Environment.MachineName.ToUpper().Contains("DEV") ? 2 : 2;
+    const string DEVICE_SLOTS = null;//"GPU:0+GPU:(0,1,2)*3@HOP+GPU:0*3@station";
+    const int CONCURRENCY_BASE = DEVICE_SLOTS == null ? 1 : 14;
+    static int CONCURRENCY = POOLED ? 8 : Environment.MachineName.ToUpper().Contains("DEV") ? CONCURRENCY_BASE : CONCURRENCY_BASE;
     static int[] OVERRIDE_DEVICE_IDs = /*POOLED ? null*/
        (Environment.MachineName.ToUpper() switch
        {
@@ -911,6 +913,7 @@ BT4 800 nodes vs SF17 0.20sec (6 threads)
         def.IsDistributedCoordinator = true;
       }
 
+      def.DeviceSlots = DEVICE_SLOTS;
 
       def.NumGamePairs = 2 * 5 * 50;// 110; // was:75
       def.ShowGameMoves = false;
@@ -972,8 +975,10 @@ BT4 800 nodes vs SF17 0.20sec (6 threads)
         //def.UseTablebasesForAdjudication = false;
       }
 
-      TournamentManager runner = new TournamentManager(def, CONCURRENCY, OVERRIDE_DEVICE_IDs);
 
+      TournamentManager runner = DEVICE_SLOTS != null
+                                              ? new TournamentManager(def)  // concurrency from def.DeviceSlots
+                                              : new TournamentManager(def, CONCURRENCY, OVERRIDE_DEVICE_IDs);
       TournamentResultStats results;
 
       //UCIEngineProcess.VERBOSE = true;
