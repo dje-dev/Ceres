@@ -14,6 +14,7 @@
 #region Using directives
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
@@ -179,7 +180,7 @@ namespace Ceres.Chess.NNBackends.CNET
 
         constants = Allocate(plan.Constants.Sum(c => c.Bytes));
         LoadConstants(file);
-        ChooseRunSize();
+        ChooseRunSize(file.Checksum);
       }
       catch
       {
@@ -488,13 +489,22 @@ namespace Ceres.Chess.NNBackends.CNET
     #region Run size
 
     /// <summary>
+    /// The choices which were made in this process, by content of the file and device.
+    /// </summary>
+    static readonly ConcurrentDictionary<(string, int), (int RunSize, long C)> choicesMade = new();
+
+
+    /// <summary>
     /// Chooses the fastest of the plan's choices (size of the runs, division of the kernels) by timing. What is best depends on the
     /// caches and the memory of the device: two positions per SM were 9% slower than one on a DGX Spark, and 10% faster on an H100.
     /// The results do not depend on it.
+    ///
+    /// An engine is often created while others already compute on the same device, which disturbs the timing. Therefore the choice of
+    /// the first engine holds for all later ones with the same file, and smaller runs must be faster in every round.
     /// </summary>
-    void ChooseRunSize()
+    void ChooseRunSize(string checksum)
     {
-      const int ROUNDS = 3;
+      const int ROUNDS = 5;
       const double WARMUP_SECONDS = 0.1;
       const double SMALL_RUN_PENALTY = 1.02; // if they are almost equal, larger runs are better because the host has less to do
 
@@ -502,6 +512,12 @@ namespace Ceres.Chess.NNBackends.CNET
       expressions["L2"] = DeviceAttribute(device, L2_BYTES);
       (int RunSize, long C)[] choices = plan.Choices.Select(c => ((int)expressions.Evaluate(c.RunSize), c.C)).ToArray();
       int largest = choices.Max(c => c.RunSize);
+
+      if (checksum != null && choicesMade.TryGetValue((checksum, device), out (int RunSize, long C) made) && choices.Contains(made))
+      {
+        Configure(made.RunSize, made.C);
+        return;
+      }
 
       // Computes about as many positions as two of the largest runs have, and returns their exact number.
       int Compute()
@@ -523,8 +539,7 @@ namespace Ceres.Chess.NNBackends.CNET
       }
 
       // In turns, because otherwise the first one would profit from a cool device which is not at its power limit yet.
-      // The fastest round counts, because other programs may use the device at the same time.
-      double[] secondsPerPosition = Enumerable.Repeat(double.MaxValue, choices.Length).ToArray();
+      double[][] secondsPerPosition = choices.Select(_ => new double[ROUNDS]).ToArray();
       for (int round = 0; round < ROUNDS && choices.Length > 1; round++)
       {
         for (int i = 0; i < choices.Length; i++)
@@ -533,13 +548,24 @@ namespace Ceres.Chess.NNBackends.CNET
           Compute();
           long start = Stopwatch.GetTimestamp();
           int positions = Compute() + Compute();
-          double seconds = Stopwatch.GetElapsedTime(start).TotalSeconds / positions;
-          secondsPerPosition[i] = Math.Min(secondsPerPosition[i], choices[i].RunSize < largest ? seconds * SMALL_RUN_PENALTY : seconds);
+          secondsPerPosition[i][round] = Stopwatch.GetElapsedTime(start).TotalSeconds / positions;
         }
       }
 
-      (int best, long c) = choices[Array.IndexOf(secondsPerPosition, secondsPerPosition.Min())];
-      Configure(best, c);
+      // The fastest round counts, because other programs may use the device at the same time.
+      int best = Enumerable.Range(0, choices.Length).Where(i => choices[i].RunSize == largest).MinBy(i => secondsPerPosition[i].Min());
+      int[] faster = Enumerable.Range(0, choices.Length).Where(i => choices[i].RunSize < largest
+        && Enumerable.Range(0, ROUNDS).All(r => secondsPerPosition[i][r] * SMALL_RUN_PENALTY < secondsPerPosition[best][r])).ToArray();
+      if (faster.Length > 0)
+      {
+        best = faster.MinBy(i => secondsPerPosition[i].Min());
+      }
+
+      Configure(choices[best].RunSize, choices[best].C);
+      if (checksum != null)
+      {
+        choicesMade[(checksum, device)] = choices[best];
+      }
     }
 
     #endregion

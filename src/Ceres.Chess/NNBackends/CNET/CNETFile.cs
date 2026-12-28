@@ -151,6 +151,12 @@ namespace Ceres.Chess.NNBackends.CNET
 
 
     /// <summary>
+    /// Checksum of the content (weights and kernels), or null if the file has none.
+    /// </summary>
+    public string Checksum => checksum;
+
+
+    /// <summary>
     /// Files whose content was found to be right: name, size and time of the last change.
     /// </summary>
     static readonly ConcurrentDictionary<(string, long, DateTime), bool> checkedFiles = new();
