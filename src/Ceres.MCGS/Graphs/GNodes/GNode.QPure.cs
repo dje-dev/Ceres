@@ -38,12 +38,6 @@ public partial struct GNode
   }
 
 
-  internal void ResetNodeQFromChildren(bool refreshSiblingContribution)
-  {
-    ResetNodeQUsingNewQPure(ComputeQPure(), refreshSiblingContribution);
-  }
-
-
   /// <summary>
   /// Resets this node's Q value using the given pure Q value, 
   /// optionally also recomputing and incorporating the sibling contribution.

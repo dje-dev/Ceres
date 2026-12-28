@@ -548,25 +548,12 @@ public record ParamsSearch
   public bool TwofoldDrawEnabled = true;
 
   /// <summary>
-  /// (PositionEquivalence mode only) Depth, in plies below the search root, to which expanded child
-  /// edges are reconciled against the CURRENT repetition context at the start of each search: any edge
-  /// whose child board is a history-level repetition (present in the graph-root -> search-root spine or
-  /// prehistory, hence a draw on EVERY search path) but which still carries non-draw visits is
-  /// reclassified as a full draw (NDrawByRepetition = N => edge.Q = 0), and affected node Q values are
-  /// refreshed bottom-up.
-  ///
-  /// Fixes a graph-reuse defect where a board-coalesced node is reused across game plies: an edge can
-  /// carry non-draw visits accumulated when the same board was reached earlier WITHOUT the repeating
-  /// history, diluting the move's value so the engine walks into a repetition with its eval frozen.
-  ///   0 = off.
-  ///   1 = search root's direct children only (the dominant, decision-determining case; cheap).
-  ///   N > 1 = also reconcile that many plies deeper (cost grows with depth). 
-  ///           Only history-level repetitions are converted, which is sound at any depth regardless of node sharing.
-  /// See GNode.ReconcileDrawByRepetitions. Is a no-op unless such a repetition exists in range.
-  /// N.B. Values higher than 2 are too expensive (exponential node count in depth,
-  ///      with MCGSPath.HashFoundInGraphRootPathOrPrehistory being called for each).
+  /// (PositionEquivalence mode only) If at the start of each search all moves which lead to a position that has
+  /// already been on the board twice are set to a draw, together with their visits from earlier searches.
+  /// Otherwise these visits outweigh the draw for a long time, and the engine walks into a repetition
+  /// with its evaluation unchanged. See RepeatedPositionReconciler. A no-op unless a position has occurred twice.
   /// </summary>
-  public int RepetitionDrawReconciliationDepth = 2; // max 2; see above
+  public bool RepetitionDrawReconciliationEnabled = true;
 
   /// <summary>
   /// If nodes should apply supplemental updates.
