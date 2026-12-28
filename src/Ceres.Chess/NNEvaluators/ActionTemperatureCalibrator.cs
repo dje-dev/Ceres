@@ -98,10 +98,7 @@ public static class ActionTemperatureCalibrator
   {
     PositionWithHistory[] positions = CalibrationFENs.Select(fen => PositionWithHistory.FromPosition(Position.FromFEN(fen + " 0 1"))).ToArray();
 
-    // Some nets use the time since the last move on each square. Assume the value used by the search if it is not known.
-    const byte PliesSinceLastMoveUnknown = 30;
-    byte[] plies = new byte[64];
-    Array.Fill(plies, PliesSinceLastMoveUnknown);
+    byte[] plies = PliesSinceLastMoveUnknown();
 
     List<PositionWithHistory> positionsAfterMove = new();
     List<byte[]> pliesAfterMove = new();
@@ -146,10 +143,23 @@ public static class ActionTemperatureCalibrator
 
 
   /// <summary>
+  /// Some nets use the time since the last move on each square.
+  /// Returns the value which the search assumes for every square if it is not known.
+  /// </summary>
+  internal static byte[] PliesSinceLastMoveUnknown()
+  {
+    const byte PLIES_UNKNOWN = 30;
+    byte[] plies = new byte[64];
+    Array.Fill(plies, PLIES_UNKNOWN);
+    return plies;
+  }
+
+
+  /// <summary>
   /// Evaluates positions and calls an action with the index of each position, the batch with its result and the index therein.
   /// The buffers of the evaluator are used, because this happens within calls to EvaluateIntoBuffers.
   /// </summary>
-  static void Evaluate(NNEvaluator evaluator, IReadOnlyList<PositionWithHistory> positions, Func<int, byte[]> pliesSinceLastMove,
+  internal static void Evaluate(NNEvaluator evaluator, IReadOnlyList<PositionWithHistory> positions, Func<int, byte[]> pliesSinceLastMove,
                        Action<int, IPositionEvaluationBatch, int> processResult)
   {
     // Evaluators use zeros if the state of the prior position is not available.

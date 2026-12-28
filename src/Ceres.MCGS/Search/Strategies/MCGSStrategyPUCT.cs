@@ -652,7 +652,7 @@ public sealed class MCGSStrategyPUCT : MCGSSelectBackupStrategyBase
       if (coldPosteriorStrength > 0 && startN > 0)
       {
         // Cold Posterior Backup: recompute from all edges (deltaW, in units of visits, is not used).
-        node.ResetQColdPosterior(ParamsSearch, coldPosteriorStrength, refreshSiblingDuringBackupToNode);
+        node.ResetQColdPosterior(ParamsSearch, coldPosteriorStrength, Engine.ColdPosteriorUncertaintyScale, refreshSiblingDuringBackupToNode);
       }
       else
       {
@@ -663,7 +663,7 @@ public sealed class MCGSStrategyPUCT : MCGSSelectBackupStrategyBase
         node.ResetNodeQUsingNewQPure(newQPure, refreshSiblingDuringBackupToNode);
         if (coldPosteriorStrength > 0)
         {
-          node.SetMeanWeightPerVisit(GNode.EvaluationWeight(node.UncertaintyValue, ParamsSearch.ColdPosteriorUncertaintyScale, ParamsSearch.ColdPosteriorUncertaintyFloor));
+          node.SetMeanWeightPerVisit(GNode.EvaluationWeight(node.UncertaintyValue, Engine.ColdPosteriorUncertaintyScale, ParamsSearch.ColdPosteriorUncertaintyFloor));
         }
       }
 

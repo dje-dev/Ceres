@@ -115,7 +115,8 @@ internal static class QRecomputeHelper
     if (engine.ColdPosteriorStrength > 0)
     {
       // As in MCGSStrategyPUCT.BackupToNode, from the now-current child values.
-      node.ResetQColdPosterior(engine.Manager.ParamsSearch, engine.ColdPosteriorStrength, refreshSiblingContribution: false);
+      node.ResetQColdPosterior(engine.Manager.ParamsSearch, engine.ColdPosteriorStrength, engine.ColdPosteriorUncertaintyScale,
+                               refreshSiblingContribution: false);
       return node.Q;
     }
     else

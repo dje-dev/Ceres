@@ -545,7 +545,7 @@ public class MCGSSelect
       {
         if (Engine.ColdPosteriorStrength > 0)
         {
-          parentNode.ResetQColdPosterior(paramsSearch, Engine.ColdPosteriorStrength, refreshSibling);
+          parentNode.ResetQColdPosterior(paramsSearch, Engine.ColdPosteriorStrength, Engine.ColdPosteriorUncertaintyScale, refreshSibling);
         }
         else
         {

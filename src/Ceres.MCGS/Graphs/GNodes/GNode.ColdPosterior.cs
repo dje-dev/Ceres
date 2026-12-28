@@ -67,17 +67,18 @@ public partial struct GNode
 
   /// <summary>
   /// Recomputes Q and the mean weight from this node's own evaluation and all visited edges.
-  /// strength: see ParamsSearch.ColdPosteriorStrength.
+  /// strength: see ParamsSearch.ColdPosteriorStrength, uncertaintyScale: see MCGSEngine.ColdPosteriorUncertaintyScale.
   /// The caller must hold the lock of this node.
   /// </summary>
-  internal void ResetQColdPosterior(ParamsSearch paramsSearch, float strength, bool refreshSiblingContribution)
+  internal void ResetQColdPosterior(ParamsSearch paramsSearch, float strength, float uncertaintyScale,
+                                    bool refreshSiblingContribution)
   {
     if (N == 0 || Terminal.IsTerminal())
     {
       return;
     }
 
-    float a = paramsSearch.ColdPosteriorUncertaintyScale;
+    float a = uncertaintyScale;
     float b = paramsSearch.ColdPosteriorUncertaintyFloor;
     // The stored mean weights are always those of full strength; in the averages a weight w counts as 1 + strength * (w - 1).
     double ownWeight = EvaluationWeight(UncertaintyValue, a, b);

@@ -116,6 +116,12 @@ public partial class MCGSEngine
   /// </summary>
   internal float ColdPosteriorStrength;
 
+  /// <summary>
+  /// ParamsSearch.ColdPosteriorUncertaintyScale, or 0 (all weights 1) if the network has no output for the
+  /// uncertainty of the value, or one which carries no information (see UncertaintyOutputCheck).
+  /// </summary>
+  internal readonly float ColdPosteriorUncertaintyScale;
+
   public MGPosition SearchRootPosMG;
 
   /// <summary>
@@ -182,6 +188,13 @@ public partial class MCGSEngine
     (int numDevices, long netFileSizeBytes) = BatchSizingInfoForEvaluator(Manager.NNEvaluator0);
     cachedNumDevicesInEvaluator = numDevices;
     cachedNetFileSizeBytes = netFileSizeBytes;
+
+    if (manager.ParamsSearch.EnableColdPosteriorBackup
+     && manager.ParamsSearch.ColdPosteriorUncertaintyScale > 0
+     && Manager.NNEvaluator0 is { UncertaintyVIsInformative: true })
+    {
+      ColdPosteriorUncertaintyScale = manager.ParamsSearch.ColdPosteriorUncertaintyScale;
+    }
 
     PostBatchHook = manager.ParamsSearch.PostBatchHook;
 

@@ -741,8 +741,9 @@ public record ParamsSearch
   /// <summary>
   /// Every network evaluation has the weight ColdPosteriorUncertaintyScale / (value uncertainty + ColdPosteriorUncertaintyFloor) in the average.
   /// The scale makes the mean weight about 1, because exact results (terminal positions, draws by repetition) have weight 1.
-  /// 0 = all weights 1. Use 0 for Ceres networks whose uncertainty output was not trained (loss weight 0, output nearly constant).
-  /// Networks without such an output (for example Lc0) need no change, their weights are always 1.
+  /// 0 = all weights 1. Networks without such an output (for example Lc0) need no change, their weights are always 1.
+  /// The same holds for networks whose output was never trained: this is recognized automatically
+  /// (see UncertaintyOutputCheck).
   /// </summary>
   public float ColdPosteriorUncertaintyScale = 0.18f;
 

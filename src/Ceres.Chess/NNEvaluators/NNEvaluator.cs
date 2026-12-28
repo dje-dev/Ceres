@@ -519,6 +519,37 @@ namespace Ceres.Chess.NNEvaluators
     #endregion
 
 
+    #region Uncertainty
+
+    private bool? uncertaintyVIsInformative;
+    private readonly object uncertaintyVLock = new();
+
+    /// <summary>
+    /// If there is an output for the uncertainty of the value and it carries information.
+    /// Some nets have this output although it was never trained (see UncertaintyOutputCheck).
+    ///
+    /// The first call evaluates some positions. Therefore it must not happen between the evaluation of a batch
+    /// and the use of its results (which may be in buffers of this evaluator).
+    /// </summary>
+    public bool UncertaintyVIsInformative
+    {
+      get
+      {
+        if (!HasUncertaintyV)
+        {
+          return false;
+        }
+
+        lock (uncertaintyVLock)
+        {
+          return uncertaintyVIsInformative ??= UncertaintyOutputCheck.IsInformative(this, NetFileName);
+        }
+      }
+    }
+
+    #endregion
+
+
     /// <summary>
     /// Evaluates positions into internal buffers. 
     /// 
