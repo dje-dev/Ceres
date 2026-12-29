@@ -664,7 +664,7 @@ namespace Ceres.Chess.NNEvaluators.Remote
           true, resultFlags, evaluator.MaxBatchSize,
           evaluator.InputsRequired, evaluator.EngineNetworkID,
           $"Ceres NNRemoteServer on {Environment.MachineName}",
-          evaluator.NumDevices, networkFileSizeBytes);
+          evaluator.NumDevices, networkFileSizeBytes, evaluator.MeasuredNPSPerDevice);
         NNRemoteProtocol.WriteMessage(stream, NNRemoteMessageType.HandshakeAck,
           writeBuffer.AsSpan(0, ackLen), false, null);
 

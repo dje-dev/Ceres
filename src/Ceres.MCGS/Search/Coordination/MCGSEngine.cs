@@ -97,9 +97,9 @@ public partial class MCGSEngine
 
   internal int numVisitsInFlight = 0;
 
-  // Evaluator metadata (constant for a search) used to bound batch sizes by network size and device count.
+  // Evaluator metadata (constant for a search) used to bound batch sizes by speed and device count.
   readonly int cachedNumDevicesInEvaluator;
-  readonly long cachedNetFileSizeBytes;
+  readonly float cachedNPSPerDevice;
 
 
   /// <summary>
@@ -185,9 +185,9 @@ public partial class MCGSEngine
     Manager = manager;
 
     // Evaluator metadata used to bound batch sizes, resolved once per evaluator instance.
-    (int numDevices, long netFileSizeBytes) = BatchSizingInfoForEvaluator(Manager.NNEvaluator0);
+    (int numDevices, float npsPerDevice) = BatchSizingInfoForEvaluator(Manager.NNEvaluator0);
     cachedNumDevicesInEvaluator = numDevices;
-    cachedNetFileSizeBytes = netFileSizeBytes;
+    cachedNPSPerDevice = npsPerDevice;
 
     if (manager.ParamsSearch.EnableColdPosteriorBackup
      && manager.ParamsSearch.ColdPosteriorUncertaintyScale > 0
@@ -292,27 +292,27 @@ public partial class MCGSEngine
 
   /// <summary>
   /// Per-evaluator memo of the values passed to OptimalBatchSizeCalculator (device count and
-  /// network file size). Keyed weakly on the evaluator instance so a retired evaluator is not
+  /// speed of each device). Keyed weakly on the evaluator instance so a retired evaluator is not
   /// kept alive by this cache.
   /// </summary>
-  static readonly ConditionalWeakTable<NNEvaluator, Tuple<int, long>> batchSizingInfoCache = new();
+  static readonly ConditionalWeakTable<NNEvaluator, Tuple<int, float>> batchSizingInfoCache = new();
 
 
   /// <summary>
-  /// Returns the (device count, network file size) pair used to bound batch sizes for the
+  /// Returns the (device count, speed of each device) pair used to bound batch sizes for the
   /// specified evaluator, computing it at most once per evaluator instance.
   /// </summary>
   /// <param name="evaluator"></param>
   /// <returns></returns>
-  static (int numDevices, long netFileSizeBytes) BatchSizingInfoForEvaluator(NNEvaluator evaluator)
+  static (int numDevices, float npsPerDevice) BatchSizingInfoForEvaluator(NNEvaluator evaluator)
   {
     if (evaluator == null)
     {
-      return (1, -1);
+      return (1, 0);
     }
 
-    Tuple<int, long> info = batchSizingInfoCache.GetValue(evaluator,
-                              e => new Tuple<int, long>(e.NumDevices, e.Info?.NetworkFileSizeBytes ?? -1));
+    Tuple<int, float> info = batchSizingInfoCache.GetValue(evaluator,
+                              e => new Tuple<int, float>(e.NumDevices, e.MeasuredNPSPerDevice));
 
     return (info.Item1, info.Item2);
   }
@@ -591,7 +591,7 @@ public partial class MCGSEngine
   /// </summary>
   internal int MaxBatchSizeForNet
     => OptimalBatchSizeCalculator.MaxBatchSizeForNet(Manager.ParamsSearch.Execution.MaxBatchSize,
-                                                     cachedNumDevicesInEvaluator, cachedNetFileSizeBytes);
+                                                     cachedNumDevicesInEvaluator, cachedNPSPerDevice);
 
   public int GetNextBatchSize(int hardMaxRootN)
   {
@@ -603,7 +603,7 @@ public partial class MCGSEngine
                                                                           paramsSearch.Execution.DualOverlappedIterators,
                                                                           paramsSearch.Execution.MaxBatchSize, paramsSearch.BatchSizeMultiplier,
                                                                           paramsSearch.EnableEarlySmallBatchSizes,
-                                                                          cachedNumDevicesInEvaluator, cachedNetFileSizeBytes);
+                                                                          cachedNumDevicesInEvaluator, cachedNPSPerDevice);
 
     targetBatchSize = Math.Min(numVisitsNeededRemaining, targetBatchSize);
     targetBatchSize = Math.Min(targetBatchSize, Manager.MaxBatchSizeDueToPossibleNearTimeExhaustion);

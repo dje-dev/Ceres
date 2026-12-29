@@ -53,20 +53,20 @@ public static class OptimalBatchSizeCalculator
   /// <param name="batchSizeMultiplier"></param>
   /// <param name="enableEarlySmallBatchSizes"></param>
   /// <param name="numDevicesInEvaluator">Number of compute devices the evaluator spans (raises the cap by 128 per extra device).</param>
-  /// <param name="netFileSizeBytes">Size in bytes of the network file (&lt;= 0 if unknown); larger nets get a smaller cap.</param>
+  /// <param name="npsPerDevice">Positions per second of each device (a high speed raises the cap).</param>
   /// <returns></returns>
   public static int CalcOptimalBatchSize(int estimatedTotalSearchNodes, int currentGraphSize,
                                          bool overlapInUse,
                                          int maxBatchSize, float batchSizeMultiplier,
                                          bool enableEarlySmallBatchSizes,
-                                         int numDevicesInEvaluator, long netFileSizeBytes)
+                                         int numDevicesInEvaluator, float npsPerDevice)
   {
     if (OverrideBatchSizeFunc is not null)
     {
       return OverrideBatchSizeFunc(currentGraphSize, maxBatchSize);
     }
 
-    maxBatchSize = MaxBatchSizeForNet(maxBatchSize, numDevicesInEvaluator, netFileSizeBytes);
+    maxBatchSize = MaxBatchSizeForNet(maxBatchSize, numDevicesInEvaluator, npsPerDevice);
     
     // Use batch size of 1 for extremely small searches.
     if (estimatedTotalSearchNodes < 10)
@@ -114,22 +114,23 @@ public static class OptimalBatchSizeCalculator
 
 
   /// <summary>
-  /// Returns the maximum batch size based on network file size and device count.
-  /// Tries to keep batch size small (for better selection quality)
-  /// but allows larger for smaller nets or more devices where this improves backend eps significantly.
+  /// Returns the maximum batch size based on the speed of the net on each device and the device count.
+  /// Tries to keep batch size small (for better selection quality) but allows larger with more devices,
+  /// or if the devices are so fast with this net that small batches would slow down the search.
   /// </summary>
   /// <param name="maxBatchSize">Limit which holds in any case.</param>
   /// <param name="numDevicesInEvaluator">Number of compute devices the evaluator spans.</param>
-  /// <param name="netFileSizeBytes">Size in bytes of the network file (&lt;= 0 if unknown).</param>
-  public static int MaxBatchSizeForNet(int maxBatchSize, int numDevicesInEvaluator, long netFileSizeBytes)
+  /// <param name="npsPerDevice">Speed of each device in positions per second (0 if unknown).</param>
+  public static int MaxBatchSizeForNet(int maxBatchSize, int numDevicesInEvaluator, float npsPerDevice)
   {
-    const long NET_FILE_SIZE_THRESHOLD_BIG = 100_000_000;
+    // Measured on a GB300: 768 instead of 512 visits made the search 13% to 16% faster with a net 256x10
+    // (about 200,000 positions per second), but not with a net 512x15 (about 80,000).
+    const float NPS_PER_DEVICE_THRESHOLD_BIG = 100_000;
     const int BATCH_SIZE_BIG = 768;
     const int BATCH_SIZE_MAX_DEFAULT = 512;
     const int BATCH_SIZE_INCREMENT_PER_DEVICE = 128;
 
-    bool isSmallNet = netFileSizeBytes > 0 && netFileSizeBytes <= NET_FILE_SIZE_THRESHOLD_BIG;
-    int baseMax = isSmallNet ? BATCH_SIZE_BIG : BATCH_SIZE_MAX_DEFAULT;
+    int baseMax = npsPerDevice > NPS_PER_DEVICE_THRESHOLD_BIG ? BATCH_SIZE_BIG : BATCH_SIZE_MAX_DEFAULT;
     int deviceCount = numDevicesInEvaluator > 0 ? numDevicesInEvaluator : 1;
     return Math.Min(maxBatchSize, baseMax + BATCH_SIZE_INCREMENT_PER_DEVICE * (deviceCount - 1));
   }

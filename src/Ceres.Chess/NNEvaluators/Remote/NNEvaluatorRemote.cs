@@ -212,6 +212,7 @@ namespace Ceres.Chess.NNEvaluators.Remote
     NNRemoteResultFlags cachedResultFlags;
     int cachedNumDevices = 1;
     EvaluatorInfo cachedInfo;
+    float cachedNPSPerDevice;
 
     #endregion
 
@@ -260,6 +261,11 @@ namespace Ceres.Chess.NNEvaluators.Remote
     /// Information about the remote evaluator (network file size as reported by the server), or null if unknown.
     /// </summary>
     public override EvaluatorInfo Info => cachedInfo;
+
+    /// <summary>
+    /// Speed of each device with large batches as measured on the server, or 0 if unknown.
+    /// </summary>
+    public override float MeasuredNPSPerDevice => cachedNPSPerDevice;
 
     #endregion
 
@@ -391,7 +397,7 @@ namespace Ceres.Chess.NNEvaluators.Remote
       }
 
       (bool success, NNRemoteResultFlags resultFlags, int maxBatch, InputTypes inputsReq, string engineNetID,
-       string serverInfo, int serverNumDevices, long serverNetFileSize) =
+       string serverInfo, int serverNumDevices, long serverNetFileSize, float serverNPSPerDevice) =
         NNRemoteSerializer.DeserializeHandshakeAck(receiveBuffer.AsSpan(0, payloadLen));
 
       if (!success)
@@ -430,11 +436,12 @@ namespace Ceres.Chess.NNEvaluators.Remote
       EngineNetworkID = engineNetID;
       Description = $"Remote({hostname}:{port})";
 
-      // Devices and network size behind the server's evaluator. The search sizes its batches from these,
-      // exactly as for a local evaluator (a server predating these fields reports neither; the device
+      // Devices, network size and speed behind the server's evaluator. The search sizes its batches from
+      // these, exactly as for a local evaluator (a server predating these fields reports none; the device
       // count is then taken from the device specification).
       cachedNumDevices = serverNumDevices > 0 ? serverNumDevices : CountDevicesInSpecification(deviceSpec);
       cachedInfo = serverNetFileSize > 0 ? new EvaluatorInfo(0, serverNetFileSize) : null;
+      cachedNPSPerDevice = serverNPSPerDevice;
 
       // Ceres/TPG networks (which advertise CompactHistories) need position histories in the
       // batches they receive. The client feeds batches through EvaluateIntoBuffers, so the

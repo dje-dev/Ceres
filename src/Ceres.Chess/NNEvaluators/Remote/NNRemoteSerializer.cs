@@ -818,7 +818,8 @@ namespace Ceres.Chess.NNEvaluators.Remote
                                              string engineNetworkID,
                                              string serverInfo,
                                              int numDevices = 0,
-                                             long networkFileSizeBytes = 0)
+                                             long networkFileSizeBytes = 0,
+                                             float measuredNPSPerDevice = 0)
     {
       int offset = 0;
       buffer[offset++] = success ? (byte)1 : (byte)0;
@@ -832,12 +833,14 @@ namespace Ceres.Chess.NNEvaluators.Remote
       offset += NNRemoteProtocol.WriteString(buffer.Slice(offset), serverInfo);
 
       // Optional trailing fields (ignored by older clients, absent from older servers):
-      // number of compute devices behind the server's evaluator and size of its network file,
-      // which the client's search uses to size batches exactly as it would for a local evaluator.
+      // number of compute devices behind the server's evaluator, size of its network file and measured
+      // speed of each device. The client's search sizes batches from these as for a local evaluator.
       BinaryPrimitives.WriteInt32LittleEndian(buffer.Slice(offset), numDevices);
       offset += 4;
       BinaryPrimitives.WriteInt64LittleEndian(buffer.Slice(offset), networkFileSizeBytes);
       offset += 8;
+      BinaryPrimitives.WriteSingleLittleEndian(buffer.Slice(offset), measuredNPSPerDevice);
+      offset += 4;
       return offset;
     }
 
@@ -847,7 +850,7 @@ namespace Ceres.Chess.NNEvaluators.Remote
     /// </summary>
     public static (bool success, NNRemoteResultFlags resultFlags, int maxBatchSize,
                     NNEvaluator.InputTypes inputsRequired, string engineNetworkID, string serverInfo,
-                    int numDevices, long networkFileSizeBytes)
+                    int numDevices, long networkFileSizeBytes, float measuredNPSPerDevice)
       DeserializeHandshakeAck(ReadOnlySpan<byte> buffer)
     {
       int offset = 0;
@@ -875,7 +878,15 @@ namespace Ceres.Chess.NNEvaluators.Remote
         offset += 8;
       }
 
-      return (success, resultFlags, maxBatchSize, inputsRequired, engineNetworkID, serverInfo, numDevices, networkFileSizeBytes);
+      float measuredNPSPerDevice = 0;
+      if (buffer.Length >= offset + 4)
+      {
+        measuredNPSPerDevice = BinaryPrimitives.ReadSingleLittleEndian(buffer.Slice(offset));
+        offset += 4;
+      }
+
+      return (success, resultFlags, maxBatchSize, inputsRequired, engineNetworkID, serverInfo,
+              numDevices, networkFileSizeBytes, measuredNPSPerDevice);
     }
 
 

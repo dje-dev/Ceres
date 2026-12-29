@@ -365,6 +365,12 @@ namespace Ceres.Chess.NNEvaluators
     public virtual int NumDevices => 1;
 
     /// <summary>
+    /// Speed of each device with large batches (positions per second), usually measured when the evaluator
+    /// is created. Zero if it was not measured. The search limits the size of its batches according to it.
+    /// </summary>
+    public virtual float MeasuredNPSPerDevice => PerformanceStats == null ? 0 : PerformanceStats.BigBatchNPS / NumDevices;
+
+    /// <summary>
     /// Returns the size in bytes of the specified file,
     /// or 0 if the path is null or the file does not exist.
     /// </summary>

@@ -88,6 +88,8 @@ namespace Ceres.Chess.NNEvaluators
 
     public override int NumDevices => BaseEvaluator.NumDevices;
 
+    public override float MeasuredNPSPerDevice => BaseEvaluator.MeasuredNPSPerDevice;
+
 
     protected override IPositionEvaluationBatch DoEvaluateIntoBuffers(IEncodedPositionBatchFlat positions, bool retrieveSupplementalResults = false)
     {

@@ -111,6 +111,7 @@ namespace Ceres.Chess.NNEvaluators
     public override int MaxBatchSize => int.MaxValue;
 
     public override int NumDevices => Evaluator.NumDevices;
+    public override float MeasuredNPSPerDevice => Evaluator.MeasuredNPSPerDevice;
     public override EvaluatorInfo Info => Evaluator.Info;
 
     public override bool PolicyReturnedSameOrderMoveList => false; // batching disturbs move list order

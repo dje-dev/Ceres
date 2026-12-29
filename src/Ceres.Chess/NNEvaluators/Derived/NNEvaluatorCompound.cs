@@ -63,6 +63,11 @@ namespace Ceres.Chess.NNEvaluators
     /// </summary>
     public override EvaluatorInfo Info => Evaluators.Length > 0 ? Evaluators[0].Info : null;
 
+    /// <summary>
+    /// Speed of each device with large batches (likewise that of the first evaluator).
+    /// </summary>
+    public override float MeasuredNPSPerDevice => Evaluators.Length > 0 ? Evaluators[0].MeasuredNPSPerDevice : 0;
+
 
     /// <summary>
     /// If the evaluator has a WDL (win/draw/loss) head.
