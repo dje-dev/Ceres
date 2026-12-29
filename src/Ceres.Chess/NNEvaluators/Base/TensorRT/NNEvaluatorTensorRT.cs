@@ -1693,7 +1693,11 @@ public class NNEvaluatorTensorRT : NNEvaluator
     // acquiring the gate (into the managed scratch buffer, then dispatched via the
     // standard path — the same combination ProcessWithHandlerDirect's own multi-sub-batch
     // fallback uses); TPG/Ceres nets already convert above, outside this region.
-    object deviceGate = DeviceExclusiveExecutionLock;
+    //
+    // Small batches need not wait. Large ones would finish together if they ran concurrently, and the device would then be
+    // idle while both iterators select. But small ones leave most of the device idle anyway, and in searches which find few
+    // new positions (long endgames with a large reused graph) the iterators would mostly wait for each other.
+    object deviceGate = numPos <= pool.MaxPositionsWithoutWaiting ? null : DeviceExclusiveExecutionLock;
     bool lc0PreconvertedForGate = NetType == ONNXNetExecutor.NetTypeEnum.LC0 && deviceGate != null;
     if (lc0PreconvertedForGate)
     {

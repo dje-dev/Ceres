@@ -62,6 +62,7 @@ namespace Ceres.Chess.NNEvaluators.CNET
     public int OutputElementsPerPosition => engine.Outputs.Sum(o => o.Size);
     public long MaxTotalOutputSize => engine.NumOutputElements(engine.MaxRunSize);
     public int MaxEngineBatchSize => engine.MaxRunSize;
+    public int MaxPositionsWithoutWaiting => engine.SmallRunSize;
     public bool UseByteInputs => true;
     public string GetInputName(int index) => engine.Input.Name;
 

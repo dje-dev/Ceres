@@ -108,6 +108,14 @@ namespace Ceres.Chess.NNBackends.CNET
     public int MaxRunSize { get; private set; }
 
     /// <summary>
+    /// Runs of up to this number of positions leave most of the device idle, so that two engines can compute such runs at the same time
+    /// in hardly more time than one of them: 0.89 instead of 1.68 ms for 2 x 32 positions on a GB300 (152 SMs).
+    /// Up to half the number of SMs would bring 2% more nodes in endgames, but cost 2% in middlegames, because the batches
+    /// of 96 visits at the end of a move would then be included.
+    /// </summary>
+    public int SmallRunSize => numSMs / 4;
+
+    /// <summary>
     /// Size of the weights on the device.
     /// </summary>
     public long WeightBytes => plan.Constants.Sum(c => c.Bytes);

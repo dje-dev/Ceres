@@ -67,6 +67,12 @@ public interface INNEnginePool : IDisposable
   /// </summary>
   int PaddedBatchCapacity(int totalPositions);
 
+  /// <summary>
+  /// Batches of up to this number of positions need not wait until the batch of another evaluator on the same device is complete
+  /// (see NNEvaluator.DeviceExclusiveExecutionLock), because the device computes both in hardly more time than one of them. 0: all have to wait.
+  /// </summary>
+  int MaxPositionsWithoutWaiting => 0;
+
   void Process(Half[] input, Half[] output, int totalPositions);
   void ProcessBytes(byte[] input, Half[] output, int totalPositions);
 

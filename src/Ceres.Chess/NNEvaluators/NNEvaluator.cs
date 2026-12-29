@@ -459,7 +459,8 @@ namespace Ceres.Chess.NNEvaluators
     /// iterator's CPU phases (select/backup/encode) overlap the other's evaluation
     /// instead of coinciding with it ("clumping", which idles the device once per
     /// batch-pair). CPU-side work should be kept outside the held region wherever
-    /// possible. Null (the default) leaves dispatches free to run concurrently.
+    /// possible. Batches which are so small that the device has room for both do not wait
+    /// (see INNEnginePool.MaxPositionsWithoutWaiting). Null (the default) leaves dispatches free to run concurrently.
     /// </summary>
     public object DeviceExclusiveExecutionLock { get; set; }
 

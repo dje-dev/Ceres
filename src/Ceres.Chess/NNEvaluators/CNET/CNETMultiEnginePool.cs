@@ -84,6 +84,7 @@ namespace Ceres.Chess.NNEvaluators.CNET
     public int OutputElementsPerPosition => workers[0].Pool.OutputElementsPerPosition;
     public long MaxTotalOutputSize => LargestPool.MaxTotalOutputSize;
     public int MaxEngineBatchSize => LargestPool.MaxEngineBatchSize;
+    public int MaxPositionsWithoutWaiting => workers.Min(w => w.Pool.MaxPositionsWithoutWaiting); // (so few positions go to a single GPU)
     public bool UseByteInputs => true;
     public string GetInputName(int index) => workers[0].Pool.GetInputName(index);
     public OutputTensorInfo[] GetOutputTensorInfo() => LargestPool.GetOutputTensorInfo();
