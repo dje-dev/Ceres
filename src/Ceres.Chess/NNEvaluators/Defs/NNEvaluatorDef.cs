@@ -460,14 +460,15 @@ namespace Ceres.Chess.NNEvaluators.Defs
     ///
     /// Supports evaluators spanning one or multiple devices (such as a Split combo,
     /// e.g. "GPU:0,1"); the number of supplied IDs must match the number of devices.
-    /// If the combo is Pooled nothing is done (the underlying evaluator is shared).
+    /// If the combo is Pooled nothing is done (the underlying evaluator is shared),
+    /// nor if the evaluator runs on the processor with a certain number of threads.
     /// </summary>
     /// <param name="deviceIDs"></param>
     public void TrySetDeviceIndices(int[] deviceIDs)
     {
-      if (DeviceCombo == NNEvaluatorDeviceComboType.Pooled)
+      if (DeviceCombo == NNEvaluatorDeviceComboType.Pooled || Devices[0].Device.DeviceIndexIsNumThreads)
       {
-        // Nothing to do, we will be sharing the same evaluator
+        // Nothing to do, we will be sharing the same evaluator (or the same threads of the processor)
         return;
       }
 
@@ -508,6 +509,17 @@ namespace Ceres.Chess.NNEvaluators.Defs
       }
 
       NNEvaluatorDeviceDef template = Devices[0].Device;
+      if (template.DeviceIndexIsNumThreads)
+      {
+        // There is only one processor, and servers for other computers know only graphics cards.
+        if (slot.Devices[0].RemoteHost != null)
+        {
+          throw new Exception($"An engine on the processor (CPU:{template.DeviceIndex}#{template.OverrideEngineType}) "
+                            + $"cannot use a device slot on another computer ({slot.Devices[0].RemoteHost}).");
+        }
+        return;
+      }
+
       int numDevices = slot.Devices.Length;
 
       (NNEvaluatorDeviceDef Device, float Fraction)[] newDevices = new (NNEvaluatorDeviceDef, float)[numDevices];

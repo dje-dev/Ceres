@@ -92,6 +92,17 @@ namespace Ceres.Chess.NNEvaluators.Defs
     /// </summary>
     public int StreamIndex = 0;
 
+    /// <summary>
+    /// If the device uses the engine CNET, which has net files of its own instead of ONNX files.
+    /// </summary>
+    internal bool IsCNET => CNET.NNEvaluatorCNET.ENGINE_TYPE.Equals(OverrideEngineType, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// If DeviceIndex is not the number of a device but a number of threads
+    /// (engine CNET on the processor, such as "CPU:16#CNET").
+    /// </summary>
+    internal bool DeviceIndexIsNumThreads => Type == NNDeviceType.CPU && IsCNET;
+
 
     /// <summary>
     /// Constructor.

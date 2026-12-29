@@ -134,8 +134,15 @@ namespace Ceres.Base.CUDA
       if (driverVersionMajor == -1)
       {
         // No device ever initialized; force this now (then release).
-        using (CUDADevice context = CUDADevice.GetContext(0))
+        try
         {
+          using CUDADevice context = CUDADevice.GetContext(0);
+        }
+        catch (Exception)
+        {
+          // The driver is installed, but there is no device which can be used. (Ceres can run on the
+          // processor then.)
+          return default;
         }
       }
 

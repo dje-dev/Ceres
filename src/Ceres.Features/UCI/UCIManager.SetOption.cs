@@ -358,7 +358,7 @@ namespace Ceres.Features.UCI
             string netIDToUse = value.Replace("\"", null).Replace("'", null);
             NetworkSpec = new NNNetSpecificationString(netIDToUse);
 
-            if (NetworkSpec.AutodownloadCeresNetIfNeeded(false))
+            if (NetworkSpec.AutodownloadCeresNetIfNeeded(false, DeviceSpec))
             {
               CreateEvaluator();
             }

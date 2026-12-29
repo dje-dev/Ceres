@@ -358,7 +358,7 @@ public partial class UCIManager
           string netIDToUse = value.Replace("\"", null).Replace("'", null);
           NetworkSpec = new NNNetSpecificationString(netIDToUse);
 
-          if (NetworkSpec.AutodownloadCeresNetIfNeeded(false))
+          if (NetworkSpec.AutodownloadCeresNetIfNeeded(false, DeviceSpec))
           {
             CreateEvaluator();
           }

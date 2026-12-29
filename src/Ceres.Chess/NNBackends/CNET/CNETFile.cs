@@ -32,6 +32,9 @@ namespace Ceres.Chess.NNBackends.CNET
   /// the order in which the kernels read them, the kernels themselves, compiled for several GPU architectures, and the
   /// plan how to run them (see CNETPlan). Written by scripts/convert.py of the CeresNetCUDA project from the ONNX file of the net.
   ///
+  /// It can also have the weights for the processor (CPU), or only these. The code for processors is part of
+  /// Ceres (see CNETProcessor).
+  ///
   /// Layout: "CNETCUDA", 4 bytes length of the header, 4 bytes format number, header (JSON), and from the next
   /// multiple of 4096 on the content, to which all offsets refer.
   /// </summary>
@@ -80,6 +83,17 @@ namespace Ceres.Chess.NNBackends.CNET
     /// </summary>
     public readonly string ActionCalibration;
 
+    /// <summary>
+    /// Size of the weights for the processor (CPU), or 0 if the file has none.
+    /// </summary>
+    public readonly long ProcessorConstantsBytes;
+
+    /// <summary>
+    /// Version of the weights for the processor (see CNETProcessorNet).
+    /// </summary>
+    public readonly int ProcessorConstantsVersion;
+
+    readonly long processorConstantsOffset;
     readonly long contentOffset;
     readonly string checksum;
     readonly Dictionary<string, CNETPlan> plans;
@@ -133,6 +147,11 @@ namespace Ceres.Chess.NNBackends.CNET
       Outputs = root.GetProperty("outputs").EnumerateArray().Select(Tensor).ToArray();
       NumParameters = root.TryGetProperty("parameters", out JsonElement parameters) ? parameters.GetInt64() : 0;
       ActionCalibration = root.TryGetProperty("action_calibration", out JsonElement calibration) ? calibration.ToString() : null;
+      if (root.TryGetProperty("processor", out JsonElement processor))
+      {
+        (processorConstantsOffset, ProcessorConstantsBytes) = (processor.GetProperty("offset").GetInt64(), processor.GetProperty("bytes").GetInt64());
+        ProcessorConstantsVersion = processor.GetProperty("version").GetInt32();
+      }
       plans = root.GetProperty("plans").EnumerateObject().ToDictionary(p => p.Name, p => new CNETPlan(p.Value));
       architectures = root.GetProperty("architectures").EnumerateObject().ToDictionary(
         a => int.Parse(a.Name),
@@ -192,7 +211,8 @@ namespace Ceres.Chess.NNBackends.CNET
     /// <summary>
     /// Compute capabilities for which the file has kernels, for example "12.0, 9.0".
     /// </summary>
-    public string ArchitecturesDescription => string.Join(", ", architectures.Keys.Select(Describe));
+    public string ArchitecturesDescription => architectures.Count > 0 ? string.Join(", ", architectures.Keys.Select(Describe))
+                                                                      : "processors (device CPU:0#CNET)";
 
     internal static string Describe(int architecture) => $"{architecture / 10}.{architecture % 10}";
 
@@ -221,6 +241,12 @@ namespace Ceres.Chess.NNBackends.CNET
       Read(offset, image);
       return image;
     }
+
+
+    /// <summary>
+    /// Reads the weights for the processor.
+    /// </summary>
+    internal void ReadProcessorConstants(Span<byte> destination) => Read(processorConstantsOffset, destination);
 
 
     /// <summary>

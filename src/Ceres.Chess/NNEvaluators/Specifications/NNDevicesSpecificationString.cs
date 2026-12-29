@@ -69,6 +69,8 @@ namespace Ceres.Chess.NNEvaluators.Specifications
     ///  "gpu:0,1"
     ///  "gpu:0,1:POOLED",
     ///  "GPU:0@0.66,1@0.34"
+    ///  "CPU" (ONNX Runtime)
+    ///  "CPU:0#CNET" (kernels of Ceres, all threads of the processor), "CPU:16#CNET" (16 threads)
     /// </summary>
     /// <param name="netString"></param>
     public NNDevicesSpecificationString(string deviceString)
@@ -123,6 +125,25 @@ namespace Ceres.Chess.NNEvaluators.Specifications
       }
 
       string[] deviceStringParts = equalsParts[0].Split(":");
+
+      // The processor (CPU) with the engine CNET. The device index is the number of threads (0: all).
+      string[] engineParts = equalsParts[0].Split('#', StringSplitOptions.TrimEntries);
+      string[] threadsParts = engineParts[0].Split(':');
+      if (threadsParts[0].Equals("CPU", StringComparison.OrdinalIgnoreCase)
+       && engineParts.Length > 1 && engineParts[1].StartsWith(CNET.NNEvaluatorCNET.ENGINE_TYPE, StringComparison.OrdinalIgnoreCase))
+      {
+        int numThreads = 0;
+        if (engineParts.Length > 2 || engineParts[1].Length > CNET.NNEvaluatorCNET.ENGINE_TYPE.Length || threadsParts.Length > 2
+         || (threadsParts.Length == 2 && !int.TryParse(threadsParts[1], NumberStyles.None, CultureInfo.InvariantCulture, out numThreads)))
+        {
+          throw new Exception($"{deviceString} not valid, examples: CPU:0#CNET (all threads of the processor) or CPU:16#CNET (16 threads)");
+        }
+
+        OverrideEngineType = engineParts[1];
+        Devices.Add((new NNEvaluatorDeviceDef(NNDeviceType.CPU, numThreads, false, null, null, OverrideEngineType), 1));
+        ComboType = NNEvaluatorDeviceComboType.Single;
+        return;
+      }
 
       if (deviceStringParts[0].ToUpper() == "CPU")
       {
@@ -285,6 +306,11 @@ namespace Ceres.Chess.NNEvaluators.Specifications
           return $"GPU:{string.Join(",", g.Select(d => d.Item1.DeviceIndex))}{engine}{remote}";
         });
         return "Device=" + string.Join("+", groupStrs);
+      }
+
+      if (firstDevice.Type == NNDeviceType.CPU && comboType == NNEvaluatorDeviceComboType.Single)
+      {
+        return "Device=CPU" + (firstDevice.OverrideEngineType == null ? "" : $":{firstDevice.DeviceIndex}#{firstDevice.OverrideEngineType}");
       }
 
       int count = 0;

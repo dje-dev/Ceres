@@ -360,7 +360,7 @@ namespace Ceres.Chess.NNEvaluators
           if (NNEvaluatorCNET.ENGINE_TYPE.Equals(deviceDef.OverrideEngineType, StringComparison.OrdinalIgnoreCase))
           {
             // Kernels of its own instead of TensorRT, from a .cnet file with the name of the net.
-            return BuildCNET(netDef.NetworkID, [deviceDef.DeviceIndex], null, optionsDict, optionsEvaluator);
+            return BuildCNET(netDef.NetworkID, [deviceDef.DeviceIndex], null, optionsDict, optionsEvaluator, deviceDef.Type == NNDeviceType.CPU);
           }
 
           bool isTorchscipt = deviceDef.OverrideEngineType?.Contains("TORCHSCRIPT", StringComparison.OrdinalIgnoreCase) == true;
@@ -691,7 +691,7 @@ namespace Ceres.Chess.NNEvaluators
     }
 
 
-    static NNEvaluator BuildCNET(string netID, int[] deviceIndices, double[] fractions, Dictionary<string, string> optionsDict, NNEvaluatorOptions options)
+    static NNEvaluator BuildCNET(string netID, int[] deviceIndices, double[] fractions, Dictionary<string, string> optionsDict, NNEvaluatorOptions options, bool onProcessor = false)
     {
       NNEvaluatorOptionsCeres optionsCNET = (options as NNEvaluatorOptionsCeres) ?? new NNEvaluatorOptionsCeres();
       optionsCNET = optionsCNET.OptionsWithOptionsDictApplied(optionsDict) as NNEvaluatorOptionsCeres;
@@ -699,7 +699,8 @@ namespace Ceres.Chess.NNEvaluators
       {
         throw new NotImplementedException("The CNET evaluator does not support head overrides.");
       }
-      return NNEvaluatorCNET.BuildEvaluator(netID, deviceIndices, optionsCNET, fractions);
+      return onProcessor ? NNEvaluatorCNET.BuildEvaluatorForProcessor(netID, numThreads: deviceIndices[0], optionsCNET)
+                         : NNEvaluatorCNET.BuildEvaluator(netID, deviceIndices, optionsCNET, fractions);
     }
 
 
@@ -985,7 +986,8 @@ namespace Ceres.Chess.NNEvaluators
           }
 
           // The same for the engine without TensorRT.
-          bool allCNET = def.Devices.All(d => NNEvaluatorCNET.ENGINE_TYPE.Equals(d.Device.OverrideEngineType, StringComparison.OrdinalIgnoreCase));
+          bool allCNET = def.Devices.All(d => d.Device.Type == NNDeviceType.GPU
+                                           && NNEvaluatorCNET.ENGINE_TYPE.Equals(d.Device.OverrideEngineType, StringComparison.OrdinalIgnoreCase));
           if (allCNET && allNetsMatch && !anyRemote && def.Nets[0].Net.Type == NNEvaluatorType.Ceres)
           {
             bool equalFractions = def.Devices.All(d => d.Fraction == def.Devices[0].Fraction);

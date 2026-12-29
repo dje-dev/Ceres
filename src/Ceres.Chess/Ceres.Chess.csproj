@@ -22,6 +22,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="NNBackends\CNET\Processor\Kernels\processor-*.bin" />
     <EmbeddedResource Include="NNBackends\CUDA\Kernels\CU\ceres_kernels.cu" />
     <EmbeddedResource Include="NNBackends\CUDA\Kernels\CU\common_kernels.cu" />
     <EmbeddedResource Include="NNBackends\CUDA\Kernels\CU\fp16_kernels.cu" />

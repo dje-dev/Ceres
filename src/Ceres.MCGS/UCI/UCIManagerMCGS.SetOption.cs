@@ -210,7 +210,10 @@ public partial class UCIManagerMCGS
     }
 
     string name = parts[2];
-    string value = command.Substring(command.IndexOf("value ") + 6);
+
+    // The value is possibly missing, for example if a GUI sends every option including those with an empty default.
+    int valueIndex = command.IndexOf("value ");
+    string value = valueIndex < 0 ? "" : command.Substring(valueIndex + "value ".Length).Trim();
 
     switch (name.ToLower())
     {
@@ -277,8 +280,10 @@ public partial class UCIManagerMCGS
 
       case "moveoverheadms":
         float moveOverheadMilliseconds = 0;
-        SetFloat(value, 0, int.MaxValue, ref moveOverheadMilliseconds, true);
-        moveOverheadSeconds = moveOverheadMilliseconds / 1000f;
+        if (SetFloat(value, 0, int.MaxValue, ref moveOverheadMilliseconds, true))
+        {
+          moveOverheadSeconds = moveOverheadMilliseconds / 1000f;
+        }
         break;
 
       case "smartpruningfactor":
@@ -326,7 +331,9 @@ public partial class UCIManagerMCGS
         CeresUserSettingsManager.Settings.LimitsManagerName = value;
         if (CeresEngine != null)
         {
-          CeresEngine.GameLimitManager = new ManagerGameLimitTest(CeresEngine.SearchParams.GameLimitUsageAggressiveness);
+          float aggressiveness = CeresEngine.SearchParams.GameLimitUsageAggressiveness;
+          CeresEngine.GameLimitManager = value == "" ? new ManagerGameLimitCeresMCGS(aggressiveness)
+                                                     : new ManagerGameLimitTest(aggressiveness);
         }
         break;
 
@@ -353,7 +360,7 @@ public partial class UCIManagerMCGS
         break;
 
       case "syzygypath":
-        tablebaseDirectory = value;
+        tablebaseDirectory = value == "" ? null : value; // (no tablebases if empty)
         break;
 
       case "cpuct":
@@ -505,8 +512,9 @@ public partial class UCIManagerMCGS
           ReinitializeEngine();
           string netIDToUse = value.Replace("\"", null).Replace("'", null);
           NetworkSpec = new NNNetSpecificationString(netIDToUse);
+          InitNetworkAndDeviceSpecsIfNeeded();
 
-          if (NetworkSpec.AutodownloadCeresNetIfNeeded(false))
+          if (NetworkSpec.AutodownloadCeresNetIfNeeded(false, DeviceSpec))
           {
             CreateEvaluator();
           }
@@ -587,63 +595,82 @@ public partial class UCIManagerMCGS
 
   void SetInt(string intStr, int minValue, int maxValue, ref int? value)
   {
+    if (intStr == "")
+    {
+      value = null; // back to the default (no value)
+      return;
+    }
+
     int setValue = 0;
-    SetInt(intStr, minValue, maxValue, ref setValue);
-    value = setValue;
+    if (SetInt(intStr, minValue, maxValue, ref setValue))
+    {
+      value = setValue;
+    }
   }
 
-  void SetInt(string intStr, int minValue, int maxValue, ref int value)
+  /// <summary>
+  /// Sets an integer option. An invalid value is reported and leaves the option unchanged (returns false).
+  /// </summary>
+  bool SetInt(string intStr, int minValue, int maxValue, ref int value)
   {
     if (!int.TryParse(intStr, out int newValue))
     {
       OutStream.WriteLine("Invalid value, expected integer");
+      return false;
     }
 
     if (newValue < minValue)
     {
       OutStream.WriteLine($"Value below minimum of {minValue}");
+      return false;
     }
     else if (newValue > maxValue)
     {
       OutStream.WriteLine($"Value above maximum of {maxValue}");
+      return false;
     }
-    else
-    {
-      value = newValue;
-    }
+
+    value = newValue;
+    return true;
   }
 
-  void SetFloat(string floatStr, float minValue, float maxValue, ref float value, bool reinitializeEngine)
+  /// <summary>
+  /// Sets a floating point option. An invalid value is reported and leaves the option unchanged (returns false).
+  /// </summary>
+  bool SetFloat(string floatStr, float minValue, float maxValue, ref float value, bool reinitializeEngine)
   {
     if (!float.TryParse(floatStr, NumberStyles.Any, CultureInfo.InvariantCulture, out float newValue))
     {
       OutStream.WriteLine("Invalid value, expected number");
+      return false;
     }
 
     if (newValue < minValue)
     {
       OutStream.WriteLine($"Value below minimum of {minValue}");
+      return false;
     }
     else if (newValue > maxValue)
     {
       OutStream.WriteLine($"Value above maximum of {maxValue}");
+      return false;
     }
-    else
-    {
-      value = newValue;
-    }
+
+    value = newValue;
 
     if (reinitializeEngine && CeresEngine != null)
     {
       ReinitializeEngine();
-    } 
+    }
+
+    return true;
   }
 
   static string SetOptionUCIDescriptions => Invariant(
 @$"
 option name Device type string default
 option name WeightsFile type string default
-option name SyzygyPath type string default
+option name SyzygyPath type string default {CeresUserSettingsManager.Settings.SyzygyPath}
 option name LogFile type string default
 option name SearchLogFile type string default
 option name MultiPV type spin default 1 min 1 max 500

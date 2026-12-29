@@ -396,7 +396,9 @@ public partial class UCIManagerMCGS
 
     while (true)
     {
-      string command = InStream.ReadLine();
+      // End of input means the program driving the engine is gone (or that all piped commands have been read),
+      // which is treated the same as "quit" (otherwise this loop would spin forever).
+      string command = InStream.ReadLine() ?? "quit";
       if (uciLogWriter != null)
       {
         LogWriteLine("IN:", command);
@@ -404,7 +406,6 @@ public partial class UCIManagerMCGS
 
       switch (command)
       {
-        case null:
         case "":
           break;
 
@@ -509,10 +510,14 @@ public partial class UCIManagerMCGS
         case "quit":
           UCIWriteLine("Ceres shutdown in progress....");
 
-          if (taskSearchCurrentlyExecuting != null)
+          // Stop any search in progress. The request is repeated until the search has ended
+          // because a search only just launched does not yet have a manager to receive it.
+          while (taskSearchCurrentlyExecuting is { } searchTask && !searchTask.Wait(20))
           {
-            CeresEngine.Search.Manager.ExternalStopRequested = true;
-            taskSearchCurrentlyExecuting?.Wait();
+            if (CeresEngine?.Search?.Manager is { } manager)
+            {
+              manager.ExternalStopRequested = true;
+            }
           }
 
           CeresEngine?.Dispose();

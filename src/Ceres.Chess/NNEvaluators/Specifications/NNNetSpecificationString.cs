@@ -201,8 +201,15 @@ namespace Ceres.Chess.NNEvaluators.Specifications
     /// are Ceres nets that are not already found locally.
     /// </summary>
     /// <param name="uciMessagesOnly"></param>
-    public bool AutodownloadCeresNetIfNeeded(bool uciMessagesOnly)
+    /// <param name="devices">the devices which will evaluate the networks, if known</param>
+    public bool AutodownloadCeresNetIfNeeded(bool uciMessagesOnly, NNDevicesSpecificationString devices = null)
     {
+      // The engine CNET does not use ONNX files. Its own files cannot be downloaded yet; if one is missing, the evaluator says so.
+      if (devices != null && devices.Devices.All(d => d.Item1.IsCNET))
+      {
+        return true;
+      }
+
       bool anyFailed = false;
 
       foreach ((NNEvaluatorNetDef def, float wtValue, float wtValue2, float wtPolicy, float wtMLH, float wtUncertainty, float wtUncertaintyP) def in NetDefs)
