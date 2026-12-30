@@ -38,7 +38,6 @@ using Ceres.MCGS.Search.Params;
 using Ceres.MCGS.Search.Paths;
 using Ceres.MCGS.Search.Strategies;
 using Ceres.MCGS.Utils;
-using Microsoft.Extensions.ObjectPool;
 
 #endregion
 
@@ -82,42 +81,6 @@ public class MCGSSelect
   [ThreadStatic]
   private static short[] singleVisitArray;
 
-  // Struct to hold deferred subpath information (avoids boxing)
-  private readonly struct DeferredSubPath : IComparable<DeferredSubPath>
-  {
-    public readonly MCGSPath SubPath;
-    public readonly int NumVisits;
-    public readonly bool LaunchParallel;
-
-    public DeferredSubPath(MCGSPath subPath, int numVisits, bool launchParallel)
-    {
-      SubPath = subPath;
-      NumVisits = numVisits;
-      LaunchParallel = launchParallel;
-    }
-
-    // Required only by the ListBounded<T> constraint (where T : IComparable<T>); never sorted.
-    public int CompareTo(DeferredSubPath other) => 0;
-  }
-
-  // Pooled object policy for ListBounded<DeferredSubPath>.
-  // Capacity must cover the worst case of every considered child deferring
-  // (numChildrenToConsider is bounded by CompressedPolicyVector.NUM_MOVE_SLOTS).
-  private sealed class DeferredSubPathListPolicy : PooledObjectPolicy<ListBounded<DeferredSubPath>>
-  {
-    public override ListBounded<DeferredSubPath> Create() => new ListBounded<DeferredSubPath>(CompressedPolicyVector.NUM_MOVE_SLOTS);
-
-    public override bool Return(ListBounded<DeferredSubPath> obj)
-    {
-      obj.Clear(false);
-      return true;
-    }
-  }
-
-  // ThreadStatic pool for ListBounded<DeferredSubPath>
-  [ThreadStatic]
-  private static DefaultObjectPool<ListBounded<DeferredSubPath>> deferredSubPathsPool;
-
   /// <summary>
   /// Constructor.
   /// </summary>
@@ -143,8 +106,8 @@ public class MCGSSelect
   ///      Handles virtual loss, FPU, CPUCT with log scaling, temperature, futility pruning, checkmate, certainty propagation.
   ///   6. Q reset (graph mode): Immediately propagate recomputed child stats to parent Q.
   ///   7. Capacity abort check.
-  ///   8. ProcessChildren via SelectVisitsEnumerator (multi-pass: unexpanded first, then visited children in two passes for parallelism). For each child with visits > 0, dispatches to one of the descent condition handlers below.
-  ///   9. Release parent lock, then dispatch deferred recursive descents (possibly via worker pool).
+  ///   8. ProcessChildren (unexpanded children first, then the expanded ones, that with most visits last). For each child with visits > 0, dispatches to one of the descent condition handlers below.
+  ///   9. Release parent lock, then continue the deferred descents (possibly on other threads, see ContinueDescents).
   ///   
   /// Descent condition taxonomy for ExtendPathsRecursively -> ProcessChildren.
   ///
@@ -181,97 +144,88 @@ public class MCGSSelect
   /// <param name="numAttemptedVisits"></param>
   public void ExtendPathsRecursively(MCGSIterator iterator, MCGSPath path, int numAttemptedVisits)
   {
-    if (!MCGSParamsFixed.InterleavedSelect)
-    {
-      ExtendPathOneLevel(iterator, path, numAttemptedVisits, null);
-      return;
-    }
+    ContinueDescents(iterator, ExtendPathOneLevel(iterator, path, numAttemptedVisits));
+  }
 
-    DescentQueue queue = descentQueue ??= new DescentQueue();
-    Debug.Assert(queue.IsEmpty);
-    try
+
+  /// <summary>
+  /// Continues the descents of a list of paths until all of them have ended.
+  ///
+  /// This thread keeps the first path and lets other threads do the rest, as long as this
+  /// is enough to be worthwhile. Because the paths with most visits are placed at the beginning of the list, the principal
+  /// variation is followed by a single thread, which leaves everything that branches off to others.
+  ///
+  /// Paths with few visits are continued by one level each in turns, rather than one after the other. A descent is a chain of
+  /// memory accesses each depending on the one before. While the data for one path is on its way, others can be processed.
+  /// </summary>
+  internal void ContinueDescents(MCGSIterator iterator, PendingDescents pending)
+  {
+    int minVisitsOtherThread = iterator.ForceSerialSelect ? int.MaxValue
+                                                          : Engine.Manager.ParamsSearch.Execution.SelectOperationParallelThresholdNumVisits;
+    while (!pending.IsEmpty)
     {
-      ExtendPathOneLevel(iterator, path, numAttemptedVisits, queue);
-      while (!queue.IsEmpty)
+      if (pending.NumVisits - pending.First.NumVisitsPending >= minVisitsOtherThread)
       {
-        queue.PrefetchUpcoming();
-        DeferredSubPath next = queue.Dequeue();
-        ExtendPathOneLevel(iterator, next.SubPath, next.NumVisits, queue);
+        ShareDescents(iterator, ref pending, minVisitsOtherThread);
       }
-    }
-    finally
-    {
-      queue.Clear(); // not already empty only in case of exception
+
+      const int PREFETCH_DISTANCE = 2;
+      MCGSPath upcoming = pending.First;
+      for (int i = 0; i < PREFETCH_DISTANCE && upcoming != null; i++)
+      {
+        upcoming = upcoming.NextPending;
+      }
+      if (upcoming != null && Prefetcher.IsPrefetchSupported)
+      {
+        PrefetchEdgeBlocks(upcoming.LeafVisitRef.ParentChildEdge.ChildNode);
+      }
+
+      MCGSPath path = pending.RemoveFirst();
+      PendingDescents next = ExtendPathOneLevel(iterator, path, path.NumVisitsPending);
+      while (!next.IsEmpty)
+      {
+        MCGSPath nextPath = next.RemoveFirst();
+        if (nextPath.NumVisitsPending >= minVisitsOtherThread
+         && (pending.IsEmpty || nextPath.NumVisitsPending > pending.First.NumVisitsPending))
+        {
+          pending.AddFirst(nextPath);
+        }
+        else
+        {
+          pending.Add(nextPath);
+        }
+      }
     }
   }
 
 
   /// <summary>
-  /// First in first out queue of descents to be continued by the current thread (see InterleavedSelect).
+  /// Gives all paths except the first to other threads, those with few visits several together.
+  /// A remainder which is too small for another thread stays in the list.
   /// </summary>
-  private sealed class DescentQueue
+  private static void ShareDescents(MCGSIterator iterator, ref PendingDescents pending, int minVisitsOtherThread)
   {
-    DeferredSubPath[] items = new DeferredSubPath[256]; // circular, length always a power of 2
-    int numDequeued;
-    int numPrefetched;
-    int numEnqueued;
-
-    public bool IsEmpty => numDequeued == numEnqueued;
-
-    public void Enqueue(in DeferredSubPath item)
+    MCGSPath kept = pending.RemoveFirst();
+    PendingDescents small = default;
+    while (!pending.IsEmpty)
     {
-      if (numEnqueued - numDequeued == items.Length)
+      MCGSPath path = pending.RemoveFirst();
+      if (path.NumVisitsPending >= minVisitsOtherThread)
       {
-        DeferredSubPath[] larger = new DeferredSubPath[items.Length * 2];
-        for (int i = numDequeued; i != numEnqueued; i++)
-        {
-          larger[i & (larger.Length - 1)] = items[i & (items.Length - 1)];
-        }
-        items = larger;
+        iterator.SelectHelpers.Give(path, path.NumVisitsPending);
+        continue;
       }
-      items[numEnqueued++ & (items.Length - 1)] = item;
-    }
 
-    public DeferredSubPath Dequeue()
-    {
-      ref DeferredSubPath slot = ref items[numDequeued++ & (items.Length - 1)];
-      DeferredSubPath item = slot;
-      slot = default; // do not keep the path (and thus graph) reachable
-      return item;
-    }
-
-    /// <summary>
-    /// Prefetches the edges of nodes about to reach the front of the queue
-    /// (whose edge headers were already prefetched when they were enqueued).
-    /// </summary>
-    public void PrefetchUpcoming()
-    {
-      if (numPrefetched - numDequeued < 0)
+      small.Add(path);
+      if (small.NumVisits >= minVisitsOtherThread)
       {
-        numPrefetched = numDequeued;
-      }
-      while (numPrefetched != numEnqueued && numPrefetched - numDequeued <= MCGSParamsFixed.InterleavedSelectPrefetchDistance)
-      {
-        if (Prefetcher.IsPrefetchSupported)
-        {
-          PrefetchEdgeBlocks(items[numPrefetched & (items.Length - 1)].SubPath.LeafVisitRef.ParentChildEdge.ChildNode);
-        }
-        numPrefetched++;
+        iterator.SelectHelpers.Give(small.First, small.NumVisits);
+        small = default;
       }
     }
-
-    public void Clear()
-    {
-      while (!IsEmpty)
-      {
-        Dequeue();
-      }
-      numDequeued = numPrefetched = numEnqueued = 0;
-    }
+    pending = small;
+    pending.AddFirst(kept);
   }
-
-  [ThreadStatic]
-  private static DescentQueue descentQueue;
 
 
   /// <summary>
@@ -305,10 +259,10 @@ public class MCGSSelect
 
 
   /// <summary>
-  /// Extends a path by selecting and processing the children of the node which it has reached. The resulting
-  /// further descents are added to the queue or, if none was specified, performed immediately (recursively).
+  /// Extends a path by selecting and processing the children of the node which it has reached (the
+  /// search root if path is null). Returns the paths which have to be continued.
   /// </summary>
-  private void ExtendPathOneLevel(MCGSIterator iterator, MCGSPath path, int numAttemptedVisits, DescentQueue queue)
+  private PendingDescents ExtendPathOneLevel(MCGSIterator iterator, MCGSPath path, int numAttemptedVisits)
   {
     Debug.Assert(numAttemptedVisits > 0);
 
@@ -333,23 +287,17 @@ public class MCGSSelect
 
     // The parent lock is held across child selection and processing, and released in a
     // finally block so an exception (e.g. path-visit pool exhaustion) cannot leave the
-    // node locked forever (the spin lock has no timeout). Deferred recursive descents
-    // are dispatched only after the lock is released.
-    ListBounded<DeferredSubPath> deferredSubPaths;
+    // node locked forever (the spin lock has no timeout). Further descents
+    // are continued only after the lock is released.
     parentNode.AcquireLock();
     try
     {
-      deferredSubPaths = ExtendPathAtLockedParent(iterator, path, numAttemptedVisits, parentNode);
+      return ExtendPathAtLockedParent(iterator, path, numAttemptedVisits, parentNode);
     }
     finally
     {
       parentNode.ReleaseLock();
     }
-
-    DispatchDeferredSubPaths(iterator, deferredSubPaths, queue);
-
-    // (If descents were queued then the path may legitimately remain unterminated until they are performed.)
-    MCGSParamsFixed.Assert(queue != null || path.TerminationReason != MCGSPathTerminationReason.NotYetTerminated, "NotYetTerminated");
   }
 
 
@@ -357,11 +305,10 @@ public class MCGSSelect
   /// Performs the per-level work requiring the parent node's lock (which the caller holds):
   /// deferred policy copy, child selection (fast path or PUCT), parent Q reset (graph mode),
   /// capacity checks and child processing.
-  /// Returns the deferred recursive descents for the caller to dispatch after releasing
-  /// the lock (null if none).
+  /// Returns the paths which have to be continued after releasing the lock.
   /// </summary>
-  private ListBounded<DeferredSubPath> ExtendPathAtLockedParent(MCGSIterator iterator, MCGSPath path,
-                                                                int numAttemptedVisits, GNode parentNode)
+  private PendingDescents ExtendPathAtLockedParent(MCGSIterator iterator, MCGSPath path,
+                                                   int numAttemptedVisits, GNode parentNode)
   {
     MCGSPathsSet pathsSet = iterator.PathsSet;
 
@@ -383,7 +330,7 @@ public class MCGSSelect
       {
         pathsSet.AddPath(path, 0);
       }
-      return null;
+      return default;
     }
 
     if (MCGSParamsFixed.PREFETCH_SELECT_FIRST_EDGE_BLOCK
@@ -545,7 +492,11 @@ public class MCGSSelect
       {
         if (Engine.ColdPosteriorStrength > 0)
         {
-          parentNode.ResetQColdPosterior(paramsSearch, Engine.ColdPosteriorStrength, Engine.ColdPosteriorUncertaintyScale, refreshSibling);
+          // The backup phase always recomputes Q from all edges, thus it is already correct unless something changed here.
+          if (childStats.AnyEdgeRefreshed || refreshSibling)
+          {
+            parentNode.ResetQColdPosterior(paramsSearch, Engine.ColdPosteriorStrength, Engine.ColdPosteriorUncertaintyScale, refreshSibling);
+          }
         }
         else
         {
@@ -561,7 +512,7 @@ public class MCGSSelect
 
     if (CapacityAbortNeeded(iterator, path, pathsSet))
     {
-      return null;
+      return default;
     }
 
 #if DEBUG
@@ -875,21 +826,19 @@ public class MCGSSelect
 
     // The parent lock is held across child processing and released in a finally block
     // (same discipline as ExtendPathsRecursively).
-    ListBounded<DeferredSubPath> deferredSubPaths;
+    PendingDescents pending;
     parentNode.AcquireLock();
     try
     {
-      deferredSubPaths = ProcessForcedChildAtLockedParent(iterator, path, parentNode, in parentPosMG,
-                                                          childIndex, numVisits);
+      pending = ProcessForcedChildAtLockedParent(iterator, path, parentNode, in parentPosMG,
+                                                 childIndex, numVisits);
     }
     finally
     {
       parentNode.ReleaseLock();
     }
 
-    DispatchDeferredSubPaths(iterator, deferredSubPaths);
-
-    MCGSParamsFixed.Assert(path.TerminationReason != MCGSPathTerminationReason.NotYetTerminated, "NotYetTerminated");
+    ContinueDescents(iterator, pending);
   }
 
 
@@ -900,9 +849,9 @@ public class MCGSSelect
   /// PUCT child selection and its side effects (unvisited-children resort, move-order
   /// rearrangement, select-phase Q reset) are intentionally bypassed.
   /// </summary>
-  private ListBounded<DeferredSubPath> ProcessForcedChildAtLockedParent(MCGSIterator iterator, MCGSPath path,
-                                                                        GNode parentNode, in MGPosition parentPosMG,
-                                                                        int childIndex, int numVisits)
+  private PendingDescents ProcessForcedChildAtLockedParent(MCGSIterator iterator, MCGSPath path,
+                                                           GNode parentNode, in MGPosition parentPosMG,
+                                                           int childIndex, int numVisits)
   {
     MCGSPathsSet pathsSet = iterator.PathsSet;
 
@@ -915,7 +864,7 @@ public class MCGSSelect
       {
         pathsSet.AddPath(path, 0);
       }
-      return null;
+      return default;
     }
 
     if (childIndex >= parentNode.NumPolicyMoves)
@@ -935,12 +884,12 @@ public class MCGSSelect
       {
         pathsSet.AddPath(path, 0);
       }
-      return null;
+      return default;
     }
 
     if (CapacityAbortNeeded(iterator, path, pathsSet))
     {
-      return null;
+      return default;
     }
 
     Span<short> childVisitCounts = stackalloc short[childIndex + 1];
@@ -1198,52 +1147,21 @@ public class MCGSSelect
 
 
   /// <summary>
-  /// Determines the dynamic threshold of visits to a child node,
-  /// based off of the ParamsSearchExecution but possibly adjusted if the
-  /// graph is large (since paths become longer and parallelism is more beneficial).
-  /// </summary>
-  int ParallelThresholdToUse
-  {
-    get
-    {
-      int threshold = Engine.Manager.ParamsSearch.Execution.SelectOperationParallelThresholdNumVisits;
-      if (threshold < int.MaxValue)
-      {
-        if (Engine.SearchRootNode.N > 50_000_000)
-        {
-          threshold = (int)(threshold * 0.40f);
-        }
-        else if (Engine.SearchRootNode.N > 15_000_000)
-        {
-          threshold = (int)(threshold * 0.60f);
-        }
-        else if (Engine.SearchRootNode.N > 3_000_000)
-        {
-          threshold = (int)(threshold * 0.80f);
-        }
-      }
-      return threshold;
-    }
-  }
-
-
-  /// <summary>
   /// Processes the per-child visit counts produced by selection: for each child with
   /// nonzero visits, creates the path visit and dispatches to the appropriate handler
   /// (terminate, defer descent, create node, etc.). Runs entirely under the parent lock
-  /// (held by the caller). Returns the deferred recursive descents for the caller to
-  /// dispatch after releasing the lock (null if none).
+  /// (held by the caller). Returns the paths which have to be continued after releasing the lock.
   /// </summary>
-  private ListBounded<DeferredSubPath> ProcessChildren(MCGSIterator iterator,
-                                                       MCGSPath path,
-                                                       int numAttemptedVisits,
-                                                       MCGSPathsSet pathsSet,
-                                                       GNode parentNode,
-                                                       in MGPosition parentPosMG,
-                                                       Span<short> childVisitCounts,
-                                                       int numChildrenToConsider,
-                                                       int numVisitsRemaining,
-                                                       float cpuctMultiplier)
+  private PendingDescents ProcessChildren(MCGSIterator iterator,
+                                          MCGSPath path,
+                                          int numAttemptedVisits,
+                                          MCGSPathsSet pathsSet,
+                                          GNode parentNode,
+                                          in MGPosition parentPosMG,
+                                          Span<short> childVisitCounts,
+                                          int numChildrenToConsider,
+                                          int numVisitsRemaining,
+                                          float cpuctMultiplier)
   {
     ParamsSearch paramsSearch = iterator.Engine.Manager.ParamsSearch;
     int minRepetitionCountForDraw = paramsSearch.TwofoldDrawEnabled ? 1 : 2;
@@ -1258,22 +1176,11 @@ public class MCGSSelect
 
     // Stochastic/warmup redescent override probability (0 = disabled; see IsTranspositionSufficientN).
     float redescentStochasticProbability = paramsSearch.RedescentStochasticProbability;
-    bool parallelEnabled = paramsSearch.Execution.SelectOperationParallelThresholdNumVisits < int.MaxValue
-                        && !iterator.ForceSerialSelect;   // probe/forced descents stay serial (RunProbeSpecs)
-    int THRESHOLD_PARALLEL = ParallelThresholdToUse;
-
-    // Multipass (parallel-launch) scanning is only useful when enough visits flow
-    // through this node for at least one child to reach the parallel threshold
-    // (a parallel launch additionally requires ~0.5 * threshold visits left over,
-    // so this bound is conservative). Otherwise a single pass suffices, avoiding
-    // the second enumeration pass over visited children (whose iterations would
-    // all be skipped anyway since no child can reach the launch threshold).
-    bool multipass = parallelEnabled && numAttemptedVisits >= THRESHOLD_PARALLEL;
 
     // Loop over child visits and perform first-level processing (create associated MCGSPathVisit, etc.).
-    // However do not initiate recursive descent yet, instead tracking deferred subpaths to process later.
-    // This allows the parent lock to be released before commencing recursive descent.
-    ListBounded<DeferredSubPath> deferredSubPaths = null;
+    // However do not descend further yet, instead return the paths which need to be continued.
+    // This allows the parent lock to be released first.
+    PendingDescents pending = default;
 
     // Enforce in-order edge expansion. The edge store requires unexpanded children to be expanded
     // in strictly ascending index order (creating edge k derives its storage block from edge k-1).
@@ -1293,45 +1200,45 @@ public class MCGSSelect
       }
     }
 
-
-    SelectVisitsEnumerator childVisitScans = new(numChildrenToConsider, parentNode.NumEdgesExpanded, multipass);
-    foreach ((SelectVisitsEnumerator.VisitsPhase phase, int childIndex) in childVisitScans)
+    // First the children not yet expanded, then the others. The expanded child with most visits comes last, because the
+    // last child to be processed continues the path itself rather than a branch of it.
+    // This way the principal variation is stored contiguously.
+    Span<byte> childIndices = stackalloc byte[numChildrenToConsider];
+    int numChildrenWithVisits = 0;
+    for (int k = parentNode.NumEdgesExpanded; k < numChildrenToConsider; k++)
     {
-      if (numVisitsRemaining == 0)
+      if (childVisitCounts[k] > 0)
       {
-        break;
+        childIndices[numChildrenWithVisits++] = (byte)k;
       }
+    }
+    int firstExpanded = numChildrenWithVisits;
+    for (int k = 0; k < Math.Min(parentNode.NumEdgesExpanded, numChildrenToConsider); k++)
+    {
+      if (childVisitCounts[k] > 0)
+      {
+        childIndices[numChildrenWithVisits++] = (byte)k;
+      }
+    }
+    for (int i = firstExpanded; i < numChildrenWithVisits - 1; i++)
+    {
+      ref byte last = ref childIndices[numChildrenWithVisits - 1];
+      if (childVisitCounts[childIndices[i]] > childVisitCounts[last])
+      {
+        (childIndices[i], last) = (last, childIndices[i]);
+      }
+    }
 
+    foreach (int childIndex in childIndices[..numChildrenWithVisits])
+    {
       int numVisitsThisChild = childVisitCounts[childIndex];
       if (numVisitsThisChild == 0)
       {
-        continue;
+        continue; // dropped because expansion of an earlier child was blocked
       }
-
-      if (phase == SelectVisitsEnumerator.VisitsPhase.MultiPassVisitedLaunchParallel && numVisitsThisChild < THRESHOLD_PARALLEL)
-      {
-        continue;
-      }
-
-      // N.B. A child with numVisitsThisChild >= THRESHOLD_PARALLEL may still legitimately
-      //      reach the NonParallel pass: the LaunchParallel pass skips it when
-      //      canLaunchParallel is false (insufficient remaining visits). A "continue" here
-      //      keyed on the threshold would silently drop such a child's visits (leaving
-      //      in-flight counts dangling and the path unterminated) - do not add one.
 
       bool isExpanded = childIndex < parentNode.NumEdgesExpanded;
-
       int numVisitsToAssign = numVisitsThisChild;
-
-      bool canLaunchParallel = multipass
-                            && (numVisitsRemaining - numVisitsThisChild) >= 0.5 * THRESHOLD_PARALLEL
-                            && numVisitsThisChild >= 1.0 * THRESHOLD_PARALLEL;
-
-      if (phase == SelectVisitsEnumerator.VisitsPhase.MultiPassVisitedLaunchParallel && !canLaunchParallel)
-      {
-        continue;
-      }
-
       numVisitsRemaining -= numVisitsThisChild;
 
       // Extract position, move and edge information needed below.
@@ -1358,7 +1265,7 @@ public class MCGSSelect
                              ref childPosInfo, graphEnabled,
                              transpositionStopMinSupportRatio, scaleRedescentByChildVolatility,
                              redescentStochasticProbability,
-                             numVisitsRemaining, canLaunchParallel, ref deferredSubPaths);
+                             numVisitsRemaining, ref pending);
       }
       else // not expanded
       {
@@ -1370,7 +1277,7 @@ public class MCGSSelect
                                numVisitsRemaining, minRepetitionCountForDraw,
                                graphEnabled, transpositionStopMinSupportRatio, scaleRedescentByChildVolatility,
                                redescentStochasticProbability,
-                               canLaunchParallel, ref deferredSubPaths, ref expansionBlocked);
+                               ref pending, ref expansionBlocked);
 
         if (expansionBlocked)
         {
@@ -1407,44 +1314,7 @@ public class MCGSSelect
       }
     }
 
-    return deferredSubPaths;
-  }
-
-
-  /// <summary>
-  /// Dispatches the deferred recursive descents collected during child processing,
-  /// either synchronously or via the worker pool. Must be called only after the
-  /// parent node's lock has been released. Returns the list to its pool.
-  /// </summary>
-  private void DispatchDeferredSubPaths(MCGSIterator iterator, ListBounded<DeferredSubPath> deferredSubPaths, DescentQueue queue = null)
-  {
-    if (deferredSubPaths == null)
-    {
-      return;
-    }
-
-    try
-    {
-      foreach (DeferredSubPath deferredSubPath in deferredSubPaths)
-      {
-        if (deferredSubPath.LaunchParallel)
-        {
-          Engine.GetWorkerPool(iterator.IteratorID).SubmitWorkItem(ExtendPathsHelper, new ExtendPathsWorkerInfo(this, iterator, deferredSubPath.SubPath, deferredSubPath.NumVisits));
-        }
-        else if (queue != null)
-        {
-          queue.Enqueue(in deferredSubPath);
-        }
-        else
-        {
-          ExtendPathsRecursively(iterator, deferredSubPath.SubPath, deferredSubPath.NumVisits);
-        }
-      }
-    }
-    finally
-    {
-      ReturnDeferredSubPathsList(deferredSubPaths);
-    }
+    return pending;
   }
 
 
@@ -1578,8 +1448,8 @@ public class MCGSSelect
                                     bool graphEnabled, float transpositionStopMinSupportRatio,
                                     bool scaleRedescentByChildVolatility,
                                     float redescentStochasticProbability,
-                                    int numVisitsRemaining, bool canLaunchParallel,
-                                    ref ListBounded<DeferredSubPath> deferredSubPaths)
+                                    int numVisitsRemaining,
+                                    ref PendingDescents pending)
   {
     // Create a new visit entry in the path for this child.
     ref MCGSPathVisit newVisit = ref AddVisitFromChildPosInfo(path, parentNode, childIndex,
@@ -1648,15 +1518,12 @@ public class MCGSSelect
         MCGSPath subPath = path.PossiblyBranched(numVisitsRemaining, numVisitsThisChild,
                                                  childPosInfo.childPositionHash96, childPosInfo.wasIrreversibleMove,
                                                  childPosInfo.moveMG);
-        // Add to list to be continued.
-        deferredSubPaths ??= GetDeferredSubPathsList();
-        deferredSubPaths.Add(new DeferredSubPath(subPath, numVisitsThisChild, canLaunchParallel));
+        pending.Add(subPath, numVisitsThisChild);
         childVisitCounts[childIndex] = 0;
 
         if (MCGSParamsFixed.PREFETCH_SELECT_CHILD_HEADERS
          && MCGSParamsFixed.PrefetchCacheLevel != Prefetcher.CacheLevel.None
-         && Prefetcher.IsPrefetchSupported
-         && !canLaunchParallel) // a parallel descent runs on another core
+         && Prefetcher.IsPrefetchSupported)
         {
           PrefetchChildEdgeHeaders(childNode, numVisitsThisChild);
         }
@@ -1699,8 +1566,7 @@ public class MCGSSelect
                                       bool graphEnabled, float transpositionStopMinSupportRatio,
                                       bool scaleRedescentByChildVolatility,
                                       float redescentStochasticProbability,
-                                      bool canLaunchParallel,
-                                      ref ListBounded<DeferredSubPath> deferredSubPaths,
+                                      ref PendingDescents pending,
                                       ref bool expansionBlocked)
   {
     // Generate into the thread-local scratch list (no allocation): most callees below only
@@ -1744,7 +1610,7 @@ public class MCGSSelect
                                  graphEnabled, transpositionStopMinSupportRatio,
                                  scaleRedescentByChildVolatility,
                                  redescentStochasticProbability,
-                                 canLaunchParallel, ref deferredSubPaths, ref expansionBlocked);
+                                 ref pending, ref expansionBlocked);
   }
 
 
@@ -1803,8 +1669,7 @@ public class MCGSSelect
                                             float transpositionStopMinSupportRatio,
                                             bool scaleRedescentByChildVolatility,
                                             float redescentStochasticProbability,
-                                            bool canLaunchParallel,
-                                            ref ListBounded<DeferredSubPath> deferredSubPaths,
+                                            ref PendingDescents pending,
                                             ref bool expansionBlocked)
   {
     // CASE 4b: create a new node, or link to existing.
@@ -1933,8 +1798,7 @@ public class MCGSSelect
         MCGSPath splitPath = path.PossiblyBranched(numVisitsRemaining, numVisitsThisChild,
                                                    childPosInfo.childPositionHash96, childPosInfo.wasIrreversibleMove,
                                                    childPosInfo.moveMG);
-        deferredSubPaths ??= GetDeferredSubPathsList();
-        deferredSubPaths.Add(new DeferredSubPath(splitPath, numVisitsThisChild, canLaunchParallel));
+        pending.Add(splitPath, numVisitsThisChild);
         childVisitCounts[childIndex] = 0;
       }
     }
@@ -2440,40 +2304,6 @@ public class MCGSSelect
 
   internal static readonly LiveStats fiftyMoveCounterDraw = MCGSParamsFixed.LOG_LIVE_STATS ? new LiveStats("50 move rule, draw(99)", 1) : null;
 
-
-  #region Helper methods for pooling
-
-  /// <summary>
-  /// Gets a ListBounded from the pool (or creates a new one if pool is empty).
-  /// </summary>
-  private static ListBounded<DeferredSubPath> GetDeferredSubPathsList()
-  {
-    deferredSubPathsPool ??= new DefaultObjectPool<ListBounded<DeferredSubPath>>(new DeferredSubPathListPolicy(), maximumRetained: 128);
-    return deferredSubPathsPool.Get();
-  }
-
-  /// <summary>
-  /// Returns a ListBounded to the pool for reuse.
-  /// </summary>
-  private static void ReturnDeferredSubPathsList(ListBounded<DeferredSubPath> list)
-  {
-    deferredSubPathsPool.Return(list);
-  }
-
-  #endregion
-
-  /// <summary>
-  /// State struct to avoid closure allocation when launching parallel recursive descent tasks.
-  /// </summary>
-  public readonly record struct ExtendPathsWorkerInfo(MCGSSelect Selector, MCGSIterator Iterator, MCGSPath SubPath, int NumVisits);
-
-  /// <summary>
-  /// Static helper to call ExtendPathsRecursively with state to avoid closure allocation.
-  /// </summary>
-  private static void ExtendPathsHelper(ExtendPathsWorkerInfo info)
-  {
-    info.Selector.ExtendPathsRecursively(info.Iterator, info.SubPath, info.NumVisits);
-  }
 
   #endregion
 }

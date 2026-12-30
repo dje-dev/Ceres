@@ -22,21 +22,19 @@ using System.Threading;
 namespace Ceres.Base.Threading
 {
   /// <summary>
-  /// A loop over a range of indices shared by the calling thread and some helpers from the thread pool,
+  /// A loop over a range of indices shared by the calling thread and some helpers from the WorkerTeam,
   /// used internally by ParallelUtils.For and ParallelUtils.ForRange.
   ///
-  /// This does the same as Parallel.For but without allocating any memory. Parallel.For creates
-  /// several objects per participating thread every time, which adds up because the search
-  /// executes multiple (very short) loops for every batch.
+  /// This does the same as Parallel.For but without allocating any memory, and it is much faster if the loop is
+  /// very short, because the helpers begin almost immediately. (The search executes several such loops for every batch.)
   ///
   /// Each participant repeatedly claims the next chunk of indices until none are left.
-  /// The caller returns as soon as all iterations are complete. In particular it does not wait for helpers
-  /// not yet started by the thread pool, hence a loop always completes even if no pool thread is available
-  /// (such as with nested loops). A helper which starts too late finds nothing left to do.
+  /// Helpers are not needed for the loop to complete. If no (or not enough) workers are available at the beginning,
+  /// the participants try again to get some after every chunk.
   ///
   /// The objects are recycled, but only after every participant (including late helpers) is finished with them.
   /// </summary>
-  internal sealed class ParallelLoop : IThreadPoolWorkItem
+  internal sealed class ParallelLoop : ITeamWork
   {
     // Description of the loop. Exactly one of the two types of body is not null.
     private int fromInclusive;
@@ -64,6 +62,11 @@ namespace Ceres.Base.Threading
     /// Number of participants (the caller and all helpers) which might still access this object.
     /// </summary>
     private PaddedInt32 numParticipants;
+
+    /// <summary>
+    /// How many helpers would still be welcome.
+    /// </summary>
+    private PaddedInt32 numHelpersWanted;
 
     private readonly ManualResetEventSlim allItemsCompleted = new();
 
@@ -93,16 +96,13 @@ namespace Ceres.Base.Threading
       loop.exception = null;
       loop.nextItem.Value = 0;
       loop.numItemsCompleted.Value = 0;
-      loop.numParticipants.Value = maxThreads;
+      loop.numParticipants.Value = 1;
+      loop.numHelpersWanted.Value = maxThreads - 1;
       loop.allItemsCompleted.Reset();
 
-      for (int i = 1; i < maxThreads; i++)
-      {
-        ThreadPool.UnsafeQueueUserWorkItem(loop, preferLocal: false);
-      }
-
+      loop.GetHelpers();
       loop.ExecuteChunks();
-      loop.allItemsCompleted.Wait();
+      loop.WaitUntilCompleted();
 
       // The bodies are no longer needed (late helpers do not get to use them), so do not keep alive what they refer to.
       Exception thrownException = loop.exception;
@@ -121,10 +121,57 @@ namespace Ceres.Base.Threading
     /// <summary>
     /// Entry point for the helpers.
     /// </summary>
-    void IThreadPoolWorkItem.Execute()
+    void ITeamWork.Execute(object argument, int number)
     {
+      GetHelpers();
       ExecuteChunks();
       EndParticipation();
+    }
+
+
+    /// <summary>
+    /// Asks workers of the team to participate, as many as are wanted and available.
+    /// At most one sleeping worker is woken up, because this takes time. (It will then wake up the next one.)
+    /// </summary>
+    private void GetHelpers()
+    {
+      bool mayWakeUp = true;
+      while (Volatile.Read(ref numHelpersWanted.Value) > 0 && Volatile.Read(ref nextItem.Value) < numItems)
+      {
+        if (Interlocked.Decrement(ref numHelpersWanted.Value) < 0)
+        {
+          Interlocked.Increment(ref numHelpersWanted.Value);
+          return;
+        }
+
+        bool wakesUp = !WorkerTeam.AnyAwake;
+        Interlocked.Increment(ref numParticipants.Value);
+        if (!WorkerTeam.TryGive(this, mayWakeUp: mayWakeUp))
+        {
+          EndParticipation(); // (never the last one, because the caller of this method participates)
+          Interlocked.Increment(ref numHelpersWanted.Value);
+          return;
+        }
+        mayWakeUp &= !wakesUp;
+      }
+    }
+
+
+    /// <summary>
+    /// Waits until the other participants have finished their last chunks. This is normally a matter of microseconds.
+    /// </summary>
+    private void WaitUntilCompleted()
+    {
+      const int MAX_POLLS = 1000;
+      for (int i = 0; Volatile.Read(ref numItemsCompleted.Value) != numItems; i++)
+      {
+        if (i == MAX_POLLS)
+        {
+          allItemsCompleted.Wait();
+          return;
+        }
+        Thread.SpinWait(1);
+      }
     }
 
 
@@ -155,6 +202,11 @@ namespace Ceres.Base.Threading
           }
         }
         numCompletedHere += end - start;
+
+        if (Volatile.Read(ref numHelpersWanted.Value) > 0 && WorkerTeam.AnyAwake)
+        {
+          GetHelpers();
+        }
       }
 
       // Every item is claimed (and thus counted) by exactly one participant, so exactly one of them reaches the total.

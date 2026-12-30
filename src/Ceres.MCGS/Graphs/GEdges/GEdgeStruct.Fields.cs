@@ -251,7 +251,11 @@ public struct GEdgeStruct
   }
 
 
-  public RunningStdDevShort StdDevEstimate;
+  /// <summary>
+  /// Mean weight per visit of the child (GNodeStruct.MeanWeightRaw) at the time when QChild was stored,
+  /// used by the Cold Posterior Backup (see GNode.ColdPosterior.cs). 0 if not known.
+  /// </summary>
+  public ushort ChildMeanWeightRaw;
 
 
   /// <summary>

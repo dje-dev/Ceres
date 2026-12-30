@@ -36,7 +36,8 @@ namespace Ceres.MCGS.Search.Strategies;
 /// <param name="SumW"></param>
 /// <param name="SumD"></param>
 /// <param name="NumVisitsAccepted"></param>
-public readonly record struct NodeSelectAccumulator(double SumN, double SumW, double SumD, int NumVisitsAccepted);
+/// <param name="AnyEdgeRefreshed">if the cached child value of any edge was stale and has been refreshed</param>
+public readonly record struct NodeSelectAccumulator(double SumN, double SumW, double SumD, int NumVisitsAccepted, bool AnyEdgeRefreshed = false);
 
 
 /// <summary>

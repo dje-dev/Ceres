@@ -402,6 +402,10 @@ public static unsafe class GraphExtractor
       }
     });
 
+    // The standalone dictionary can only be carried over if the new store is not larger than the prior one, because the limit
+    // on its number of entries was fixed when it was created (see Graph.NewStandaloneDictionary).
+    bool carryOverStandaloneDictionary = carryOverDictionaries && maxNodesTargetStore <= oldGraph.Store.MaxNodes;
+
     // We carry the prior graph's transposition dictionaries over to the new graph below (and Phase 6
     // of FinalizeAfterCopy refills them in place), so the new graph's own constructor-built dictionaries
     // are immediately discarded. Pass a minimal dictionarySizeHint (clamped up to the 16K floor in
@@ -418,7 +422,7 @@ public static unsafe class GraphExtractor
                          priorHistory: priorMoves,
                          testFlag: oldGraph.TestFlag,
                          maintainSiblingSets: oldGraph.MaintainSiblingSets,
-                         dictionarySizeHint: carryOverDictionaries ? 1 : numReachable);
+                         dictionarySizeHint: carryOverStandaloneDictionary ? 1 : numReachable);
 
     // Carry over the prior graph's transposition dictionary ALLOCATION. Extraction remaps every node
     // index, so the entry VALUES (node indices / GNodeIndexSetIndex) cannot be reused -- but the
@@ -430,12 +434,15 @@ public static unsafe class GraphExtractor
     // native store, so the managed dictionaries live on, owned by the new graph.
     // (carryOverDictionaries == false is a benchmarking aid: the new graph keeps its own freshly
     //  allocated dictionaries, leaving the old graph fully intact and still searchable.)
-    if (carryOverDictionaries)
+    if (carryOverStandaloneDictionary)
     {
       (newGraph.transpositionsPosStandalone as IDisposable)?.Dispose();
       newGraph.transpositionsPosStandalone = oldGraph.transpositionsPosStandalone;
-      newGraph.transpositionPositionAndSequence = oldGraph.transpositionPositionAndSequence;
       oldGraph.transpositionsPosStandalone = null;
+    }
+    if (carryOverDictionaries)
+    {
+      newGraph.transpositionPositionAndSequence = oldGraph.transpositionPositionAndSequence;
       oldGraph.transpositionPositionAndSequence = null;
     }
 

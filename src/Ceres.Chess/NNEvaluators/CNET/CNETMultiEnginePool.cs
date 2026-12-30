@@ -176,6 +176,17 @@ namespace Ceres.Chess.NNEvaluators.CNET
     }
 
 
+    /// <inheritdoc/>
+    public void SetInputBuffer(byte[] buffer, int numBytes)
+    {
+      bool isRegistered = false;
+      foreach (Worker worker in workers)
+      {
+        isRegistered = worker.Pool.SetInputBuffer(buffer, numBytes, isRegistered);
+      }
+    }
+
+
     /// <summary>
     /// Evaluates a batch. The handler is called by several threads at the same time, for different positions.
     /// </summary>

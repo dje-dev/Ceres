@@ -67,6 +67,11 @@ internal class GatheredChildStats
   /// </summary>
   internal double SumDVisited;
 
+  /// <summary>
+  /// If the cached child value of any edge was stale and has been refreshed.
+  /// </summary>
+  internal bool AnyEdgeRefreshed;
+
   internal SpanAligned<float> N;
   internal SpanAligned<float> NInFlightAdjusted; // weighted sum across all selectors (by 1 or collision fraction)
   internal SpanAligned<float> P;
@@ -101,6 +106,7 @@ internal class GatheredChildStats
     SumNVisited = 0;
     SumWVisited = 0;
     SumDVisited = 0;
+    AnyEdgeRefreshed = false;
   }
 
 

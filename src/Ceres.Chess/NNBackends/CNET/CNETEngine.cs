@@ -140,6 +140,10 @@ namespace Ceres.Chess.NNBackends.CNET
     readonly List<ulong> runAllocations = new();
     readonly List<IntPtr> argumentBlocks = new();
 
+    // Memory of the caller from which the device copies inputs directly (null if none), see SetInputBuffer.
+    byte[] inputBuffer;
+    bool mustUnregisterInputBuffer;
+
     bool isDisposed;
 
 
@@ -237,16 +241,47 @@ namespace Ceres.Chess.NNBackends.CNET
 
 
     /// <summary>
-    /// Copies the input of a run into a slot and starts its transfer to the device.
+    /// Announces an array which inputs will be part of. The device then copies them from there by itself.
+    /// (Inputs which are not in this array, and all if the platform does not support this, are first copied to memory from which it can.)
+    /// No run may be in progress.
+    /// </summary>
+    /// <param name="buffer">array allocated as pinned, or null</param>
+    /// <param name="numBytes">size of the part of the array which will be used</param>
+    /// <param name="isRegistered">if another engine has already registered this part (see TryRegisterPinned)</param>
+    /// <returns>if the device will copy from the array</returns>
+    public bool SetInputBuffer(byte[] buffer, int numBytes, bool isRegistered)
+    {
+      using ContextScope scope = new(context);
+      if (mustUnregisterInputBuffer)
+      {
+        UnregisterPinned(Marshal.UnsafeAddrOfPinnedArrayElement(inputBuffer, 0));
+      }
+      mustUnregisterInputBuffer = buffer != null && !isRegistered && TryRegisterPinned(Marshal.UnsafeAddrOfPinnedArrayElement(buffer, 0), numBytes);
+      inputBuffer = isRegistered || mustUnregisterInputBuffer ? buffer : null;
+      return inputBuffer != null;
+    }
+
+
+    /// <summary>
+    /// Starts the transfer of the input of a run to the device. The input must not be changed until the run is complete.
     /// The previous run of the slot must be complete.
     /// </summary>
     public void Upload(int slot, ReadOnlySpan<byte> input)
     {
       Slot s = slots[slot];
-      input.CopyTo(new Span<byte>((void*)s.PinnedInput, MaxRunSize * Input.Size));
+      IntPtr source;
+      if (inputBuffer != null && inputBuffer.AsSpan().Overlaps(input, out int offset))
+      {
+        source = Marshal.UnsafeAddrOfPinnedArrayElement(inputBuffer, offset);
+      }
+      else
+      {
+        source = s.PinnedInput;
+        input.CopyTo(new Span<byte>((void*)source, MaxRunSize * Input.Size));
+      }
 
       using ContextScope scope = new(context);
-      CopyToDeviceAsync(s.Input, s.PinnedInput, input.Length, uploadStream);
+      CopyToDeviceAsync(s.Input, source, input.Length, uploadStream);
       RecordEvent(s.Uploaded, uploadStream);
     }
 
@@ -470,6 +505,7 @@ namespace Ceres.Chess.NNBackends.CNET
       {
         FreeRunBuffers();
       }
+      SetInputBuffer(null, 0, false);
       if (constants != 0)
       {
         Free(constants);

@@ -49,7 +49,7 @@ namespace Ceres.MCGS.Search.PUCT;
 /// the whole node (parent N and in-flight counts, the CPUCT product) remain double and are
 /// narrowed only when entering the vector kernel.
 /// </summary>
-public unsafe static class PUCTScoreCalcVector
+public unsafe static partial class PUCTScoreCalcVector
 {
   public const int MAX_CHILDREN = 64;
 
@@ -161,27 +161,8 @@ public unsafe static class PUCTScoreCalcVector
 
 
   /// <summary>
-  /// Worker method that coordinates looping over all the requested visits,
-  /// including a performance optimization that attempts to 
-  /// detect the condition where many consecutive visits will be made to the same child.
+  /// Worker method that computes the scores, or the number of visits for each child.
   /// </summary>
-  /// <param name="parentN"></param>
-  /// <param name="parentNInFlight"></param>
-  /// <param name="p"></param>
-  /// <param name="w"></param>
-  /// <param name="n"></param>
-  /// <param name="nInFlight"></param>
-  /// <param name="numChildren"></param>
-  /// <param name="numVisitsToCompute"></param>
-  /// <param name="outputScores"></param>
-  /// <param name="outputChildVisitCounts"></param>
-  /// <param name="numBlocks"></param>
-  /// <param name="virtualLossMultiplier"></param>
-  /// <param name="uctParentPower"></param>
-  /// <param name="cpuctValue"></param>
-  /// <param name="qWhenNoChildren"></param>
-  /// <param name="uctDenominatorPower"></param>
-  [SkipLocalsInit]
   private static int Compute(int parentN, double qParent, double parentNInFlight,
                              GatheredChildStats childStats,
                              int numChildren, int numVisitsToCompute,
@@ -193,270 +174,252 @@ public unsafe static class PUCTScoreCalcVector
                              float thresholdPUCTSuboptimalityReject,
                              float[] quncScoreBonus = null, float[] quncUMultiplier = null)
   {
-    // Load the vectors that do not change
-    Span<float> nInFlight = childStats.NInFlightAdjusted.Span;
+    double numVisitsByParentToChildren = parentNInFlight + (parentN < 2 ? 1 : parentN - 1);
+    ScoreFormula formula = new(cpuctValue, numVisitsByParentToChildren, uctParentPower, (float)uctDenominatorPower,
+                               virtualLossMultiplier, (float)qWhenNoChildren);
+    ScoredChildren children = new(childStats, numChildren, qWhenNoChildrenPerChild, quncScoreBonus, quncUMultiplier);
 
-
-    int maxScratchChildren = (int)MathUtils.RoundedUp(Math.Min(MAX_CHILDREN, numChildren + numVisitsToCompute), Vector<float>.Count);
-    Span<float> childScores = stackalloc float[maxScratchChildren];
-
-    int numVisits = 0;
-    int numTooSuboptimal = 0;
-
-    // Allow at least 1 and up to 20% of requested visits to exceed the limit (or up to 5% of parent N).
-    int maxVisitsAllowedOverSuboptimalityLimit = 1 + Math.Max(numVisitsToCompute / 5, parentN / 20);
-
-    while (numVisits < numVisitsToCompute
-        || numVisits == 0 && numVisitsToCompute == 0) // just querying scores, no children to select
+    if (numVisitsToCompute > 1)
     {
-      // Get constant term handy
-      double numVisitsByParentToChildren = parentNInFlight + (parentN < 2 ? 1 : parentN - 1);
-      double cpuctSqrtParentN = cpuctValue * ParamsSelect.UCTParentMultiplier(numVisitsByParentToChildren, uctParentPower);
-      ComputeChildScores(childStats, numChildren, qWhenNoChildren, qWhenNoChildrenPerChild, virtualLossMultiplier,
-                         childScores, cpuctSqrtParentN, uctDenominatorPower, quncScoreBonus, quncUMultiplier);
+      // Allow at least 1 and up to 20% of requested visits to exceed the limit (or up to 5% of parent N).
+      int maxVisitsAllowedOverSuboptimalityLimit = 1 + Math.Max(numVisitsToCompute / 5, parentN / 20);
+      return AllocateVisits(in children, numVisitsToCompute, in formula, outputChildVisitCounts,
+                            new SuboptimalityLimit(thresholdPUCTSuboptimalityReject, qParent, maxVisitsAllowedOverSuboptimalityLimit, numVisitsToCompute));
+    }
 
-      // Assert that none of the scores were NaN.
-#if DEBUG
-      // TODO: remove conditional compilation once TensorPrimitives versioning issue resolved.
-      Debug.Assert(!float.IsNaN(TensorPrimitives.Max(childScores[..numChildren])));
-#endif
-      // Save back to output scores (if these were requested)
-      if (!outputScores.IsEmpty)
+    Span<float> childScores = stackalloc float[MAX_CHILDREN];
+    ComputeChildScores(in children, in formula, formula.Exploration(0), childScores);
+
+    // Scores are exposed to callers (diagnostics / root move statistics) as double;
+    // widen on the way out rather than holding the whole kernel at double precision.
+    if (!outputScores.IsEmpty)
+    {
+      for (int i = 0; i < numChildren; i++)
       {
-        Debug.Assert(numVisits <= 1);
-
-        // Scores are exposed to callers (diagnostics / root move statistics) as double;
-        // widen on the way out rather than holding the whole kernel at double precision.
-        Span<float> scoresSpan = childScores[..numChildren];
-        for (int i = 0; i < scoresSpan.Length; i++)
-        {
-          outputScores[i] = scoresSpan[i];
-        }
-      }
-
-      if (numVisitsToCompute == 0)
-      {
-        return numVisits;
-      }
-
-      // Find the best child and record this visit
-      int maxIndex = ArrayUtils.IndexOfElementWithMaxValue(childScores, numChildren);
-
-      if (thresholdPUCTSuboptimalityReject < float.MaxValue)
-      {
-        // Determine suboptimality of this child wrt. parent Q.
-        double thisQ = childStats.W.Span[maxIndex] / childStats.N.Span[maxIndex];
-        double qSuboptimality = thisQ + qParent;
-
-        if (qSuboptimality > thresholdPUCTSuboptimalityReject)
-        {
-          numTooSuboptimal++;
-
-          if (numTooSuboptimal > maxVisitsAllowedOverSuboptimalityLimit)
-          {
-            //if (Random.Shared.Next(100) == 0)
-            //  Console.WriteLine($"Reducing visit count from {numVisitsToCompute} to {numVisits} at parentN= {parentN} due to Q suboptimality {qSuboptimality}");
-            return numVisits;
-          }
-        }
-      }
-
-      // Update items to reflect this visit
-      parentNInFlight += 1;
-      nInFlight[maxIndex] += 1;
-      numVisits += 1;
-
-      outputChildVisitCounts[maxIndex] += 1;
-
-      int numRemainingVisits = numVisitsToCompute - numVisits;
-
-      // If we just found our first child we repeatedly try to  
-      // "jump ahead" by 10 visits at a time 
-      // as long as the first top child child remains the best child.
-      // This optimizes for the common case that one child is dominant,
-      // and empirically reduces the number of calls to ComputeChildScores by more than 30%. 
-      const int REPEATED_VISITS_DIVISOR = 10;
-      int numAdditionalTryVisitsPerIteration = Math.Max(10, numRemainingVisits / REPEATED_VISITS_DIVISOR);
-      if (numVisits == 1 && numRemainingVisits > numAdditionalTryVisitsPerIteration + 5)
-      {
-        int numSuccessfulVisitsAllIterations = 0;
-
-        do
-        {
-          // Modify state to simulate additional visits to this top child
-          double newNInFlight = nInFlight[maxIndex] += numAdditionalTryVisitsPerIteration;
-
-          // Compute new child scores
-          numVisitsByParentToChildren = newNInFlight + parentNInFlight + (parentN < 2 ? 1 : parentN - 1);
-          cpuctSqrtParentN = cpuctValue * ParamsSelect.UCTParentMultiplier(numVisitsByParentToChildren, uctParentPower);
-          ComputeChildScores(childStats, numChildren, qWhenNoChildren, qWhenNoChildrenPerChild, virtualLossMultiplier,
-                             childScores, cpuctSqrtParentN, uctDenominatorPower, quncScoreBonus, quncUMultiplier);
-
-          // Check if the best child was still the same
-          if (maxIndex == ArrayUtils.IndexOfElementWithMaxValue(childScores, numChildren))
-          {
-            // Child remained same, increment successful count
-            numSuccessfulVisitsAllIterations += numAdditionalTryVisitsPerIteration;
-          }
-          else
-          {
-            // Failed, back out the last update to nInFlight and stop iterating
-            nInFlight[maxIndex] -= numAdditionalTryVisitsPerIteration;
-
-            break;
-          }
-
-          numAdditionalTryVisitsPerIteration = Math.Max(10, numRemainingVisits / REPEATED_VISITS_DIVISOR);
-        } while (numRemainingVisits - numSuccessfulVisitsAllIterations > numAdditionalTryVisitsPerIteration);
-
-        if (numSuccessfulVisitsAllIterations > 0)
-        {
-          // The nInFlight have already been kept continuously up to date
-          // but need to update the other items to reflect these visits
-          parentNInFlight += numSuccessfulVisitsAllIterations;
-          numVisits += numSuccessfulVisitsAllIterations;
-          if (!outputChildVisitCounts.IsEmpty)
-          {
-            outputChildVisitCounts[maxIndex] += (short)numSuccessfulVisitsAllIterations;
-          }
-        }
+        outputScores[i] = childScores[i];
       }
     }
 
-    return numVisits;
+    if (numVisitsToCompute == 1)
+    {
+      outputChildVisitCounts[ArrayUtils.IndexOfElementWithMaxValue(childScores, numChildren)] += 1;
+    }
+    return numVisitsToCompute;
+  }
+
+
+  #region Inputs of the score formula
+
+  /// <summary>
+  /// The quantities in the score formula which are common to all children of a node.
+  /// </summary>
+  private readonly struct ScoreFormula
+  {
+    readonly double cpuct;
+    readonly double numVisitsToChildren;
+    readonly float numeratorPower;
+
+    /// <summary>Exponent of the number of visits in the denominator of the exploration term.</summary>
+    internal readonly float DenominatorPower;
+
+    /// <summary>Q with which each visit in flight is counted.</summary>
+    internal readonly float VirtualLoss;
+
+    /// <summary>Q of children without visits (if there is no value for each child).</summary>
+    internal readonly float QWhenNoChildren;
+
+    internal ScoreFormula(double cpuct, double numVisitsToChildren, float numeratorPower, float denominatorPower, float virtualLoss, float qWhenNoChildren)
+    {
+      this.cpuct = cpuct;
+      this.numVisitsToChildren = numVisitsToChildren;
+      this.numeratorPower = numeratorPower;
+      DenominatorPower = denominatorPower;
+      VirtualLoss = virtualLoss;
+      QWhenNoChildren = qWhenNoChildren;
+    }
+
+    /// <summary>
+    /// The factor of the exploration term which depends on the parent, after a number of additional visits.
+    /// </summary>
+    internal float Exploration(int numAdditionalVisits)
+      => (float)(cpuct * ParamsSelect.UCTParentMultiplier(numVisitsToChildren + numAdditionalVisits, numeratorPower));
   }
 
 
   /// <summary>
-  /// Computes the PUCT child scores for this node into computedChildScores.
+  /// The quantities in the score formula which differ between children, for all children of a node or a selection of them.
+  /// All arrays extend to a multiple of the vector length (the values beyond Count do not matter).
   /// </summary>
-  /// <param name="p"></param>
-  /// <param name="w"></param>
-  /// <param name="n"></param>
-  /// <param name="nInFlight"></param>
-  /// <param name="numChildren"></param>
-  /// <param name="qWhenNoChildren"></param>
-  /// <param name="virtualLossMultiplier"></param>
-  /// <param name="computedChildScores"></param>
-  /// <param name="cpuctSqrtParentN"></param>
-  /// <param name="uctDenominatorPower"></param>
-  private static void ComputeChildScores(GatheredChildStats childStats,
-                                         int numChildren,
-                                         double qWhenNoChildren, float[] qWhenNoChildrenPerChild,
-                                         double virtualLossMultiplier, Span<float> computedChildScores,
-                                         double cpuctSqrtParentN, double uctDenominatorPower,
-                                         float[] quncScoreBonus = null, float[] quncUMultiplier = null)
+  private ref struct ScoredChildren
   {
-    // Note: SIMD path blends action into Q globally via weight (Q = (1-w)*Q + w*A).
-    //       The new FPUType.ActionHead mode uses action values as per-child FPU instead,
-    //       which flows through qWhenNoChildrenPerChild and does not require the blending logic.
+    internal const int NUM_FIELDS = 7;
 
-#if OLD_ACTION_COMMENT
-    Need to review / harmonize logic between these two methods(pick which one is intended).
-Findings comparing ComputeChildScoresSIMD vs ComputeChildScoresNonSIMD(ignoring commented -out code):
-	Action - head logic not equivalent(High)
-	SIMD path: Only blends action head into Q if ACTION_ENABLED is defined, 
-  using Q = (1 - w)*Q + w*A for all items when weight != 0.
-	Non - SIMD path: Always compiled and applies a different rule
-  only for unvisited moves (i > 0 && N[i] == 0 && weight != 0): 
-    Q = max(Q, A[i] + 0.10).No global blending.
-This changes selection behavior even when ACTION_ENABLED is not defined and adds a fixed +0.10 offset floor.
-#endif
+    internal int Count;
 
+    internal readonly Span<float> P;
+    internal readonly Span<float> W;
+    internal readonly Span<float> N;
+    internal readonly Span<float> NInFlight;
+
+    // Optional (empty if not used)
+    internal readonly Span<float> QUnvisitedPerChild;
+    internal readonly Span<float> ScoreBonuses;  // Q-uncertainty methods M1/M2/M3, attention: added to the score
+    internal readonly Span<float> UMultipliers;  // Q-uncertainty method M4: multiplies the exploration term
+
+
+    /// <summary>
+    /// Constructor for all children of a node.
+    /// </summary>
+    internal ScoredChildren(GatheredChildStats stats, int count, float[] qUnvisitedPerChild, float[] scoreBonuses, float[] uMultipliers)
+    {
+      Count = count;
+      P = stats.P.Span;
+      W = stats.W.Span;
+      N = stats.N.Span;
+      NInFlight = stats.NInFlightAdjusted.Span;
+      QUnvisitedPerChild = qUnvisitedPerChild;
+      ScoreBonuses = scoreBonuses;
+      UMultipliers = uMultipliers;
+    }
+
+
+    /// <summary>
+    /// Constructor for an (initially empty) selection of children, using memory for NUM_FIELDS * MAX_CHILDREN values.
+    /// </summary>
+    internal ScoredChildren(in ScoredChildren source, float* storage)
+    {
+      Count = 0;
+      P = new(storage, MAX_CHILDREN);
+      W = new(storage + MAX_CHILDREN, MAX_CHILDREN);
+      N = new(storage + 2 * MAX_CHILDREN, MAX_CHILDREN);
+      NInFlight = new(storage + 3 * MAX_CHILDREN, MAX_CHILDREN);
+      QUnvisitedPerChild = source.QUnvisitedPerChild.IsEmpty ? default : new(storage + 4 * MAX_CHILDREN, MAX_CHILDREN);
+      ScoreBonuses = source.ScoreBonuses.IsEmpty ? default : new(storage + 5 * MAX_CHILDREN, MAX_CHILDREN);
+      UMultipliers = source.UMultipliers.IsEmpty ? default : new(storage + 6 * MAX_CHILDREN, MAX_CHILDREN);
+    }
+
+
+    /// <summary>
+    /// Adds a copy of a child to a selection.
+    /// </summary>
+    internal void Add(in ScoredChildren source, int index)
+    {
+      P[Count] = source.P[index];
+      W[Count] = source.W[index];
+      N[Count] = source.N[index];
+      NInFlight[Count] = source.NInFlight[index];
+      if (!QUnvisitedPerChild.IsEmpty)
+      {
+        QUnvisitedPerChild[Count] = source.QUnvisitedPerChild[index];
+      }
+      if (!ScoreBonuses.IsEmpty)
+      {
+        ScoreBonuses[Count] = source.ScoreBonuses[index];
+      }
+      if (!UMultipliers.IsEmpty)
+      {
+        UMultipliers[Count] = source.UMultipliers[index];
+      }
+      Count++;
+    }
+
+    internal readonly float QUnvisited(int index, in ScoreFormula formula) => QUnvisitedPerChild.IsEmpty ? formula.QWhenNoChildren : QUnvisitedPerChild[index];
+    internal readonly float ScoreBonus(int index) => ScoreBonuses.IsEmpty ? 0 : ScoreBonuses[index];
+    internal readonly float UMultiplier(int index) => UMultipliers.IsEmpty ? 1 : UMultipliers[index];
+  }
+
+  #endregion
+
+
+  /// <summary>
+  /// Computes the PUCT scores of children.
+  /// </summary>
+  /// <param name="children"></param>
+  /// <param name="formula"></param>
+  /// <param name="exploration">see ScoreFormula.Exploration</param>
+  /// <param name="scores"></param>
+  private static void ComputeChildScores(in ScoredChildren children, in ScoreFormula formula, float exploration, Span<float> scores)
+  {
     if (ENABLE_SIMD_CALCS && Vector.IsHardwareAccelerated)
     {
-      ComputeChildScoresSIMD(childStats, numChildren, qWhenNoChildren, qWhenNoChildrenPerChild,
-                             virtualLossMultiplier, computedChildScores,
-                             cpuctSqrtParentN, uctDenominatorPower, quncScoreBonus, quncUMultiplier);
+      ComputeChildScoresSIMD(in children, in formula, exploration, scores);
     }
     else
     {
-      ComputeChildScoresNonSIMD(childStats, numChildren, qWhenNoChildren, qWhenNoChildrenPerChild,
-                                virtualLossMultiplier, computedChildScores,
-                                cpuctSqrtParentN, uctDenominatorPower, quncScoreBonus, quncUMultiplier);
+      for (int i = 0; i < children.Count; i++)
+      {
+        scores[i] = ChildScore(in children, i, 0, in formula, exploration);
+      }
     }
   }
 
 
-  private static void ComputeChildScoresSIMD(GatheredChildStats childStats,
-                                             int numChildren,
-                                             double qWhenNoChildren, float[] qWhenNoChildrenPerChild,
-                                             double virtualLossMultiplier, Span<float> computedChildScores,
-                                             double cpuctSqrtParentN, double uctDenominatorPower,
-                                             float[] quncScoreBonus = null, float[] quncUMultiplier = null)
+  private static void ComputeChildScoresSIMD(in ScoredChildren children, in ScoreFormula formula, float exploration, Span<float> scores)
   {
-    // Narrow the node-level scalars once, outside the per-block loop.
-    float virtualLossMultiplierF = (float)virtualLossMultiplier;
-    float cpuctSqrtParentNF = (float)cpuctSqrtParentN;
-    float qWhenNoChildrenF = (float)qWhenNoChildren;
+    bool hasAdjustments = !children.ScoreBonuses.IsEmpty || !children.UMultipliers.IsEmpty;
+    Vector<float> vQUnvisited = new(formula.QWhenNoChildren);
 
-    int simdWidth = Vector<float>.Count;
-    int numBlocks = numChildren / simdWidth + (numChildren % simdWidth == 0 ? 0 : 1);
-
-    Span<float> p = childStats.P.Span;
-    Span<float> w = childStats.W.Span;
-    Span<float> n = childStats.N.Span;
-    Span<float> nInFlight = childStats.NInFlightAdjusted.Span;
-
-    int blockCount = 0;
-    while (blockCount < numBlocks)
+    // (All arrays are long enough for whole vectors, no tail handling required.)
+    for (int i = 0; i < children.Count; i += Vector<float>.Count)
     {
-      int startOffset = blockCount * simdWidth;
-
-      // Load vectors from spans (caller guarantees adequate padding; no tail handling required)
-      Vector<float> vW = new(w[startOffset..]);
-      Vector<float> vN = new(n[startOffset..]);
-      Vector<float> vP = new(p[startOffset..]);
-      Vector<float> vQWhenNoChildren;
-      if (qWhenNoChildrenPerChild != null)
+      Vector<float> vW = new(children.W[i..]);
+      Vector<float> vN = new(children.N[i..]);
+      Vector<float> vP = new(children.P[i..]);
+      Vector<float> vNInFlight = new(children.NInFlight[i..]);
+      if (!children.QUnvisitedPerChild.IsEmpty)
       {
-        ReadOnlySpan<float> qNoChildrenSpan = qWhenNoChildrenPerChild.AsSpan(startOffset);
-
-        if (qNoChildrenSpan.Length >= Vector<float>.Count)
-        {
-          // Hot path: a full vector is available - load straight from the array.
-          vQWhenNoChildren = new Vector<float>(qNoChildrenSpan);
-        }
-        else
-        {
-          // Tail only: pad the missing lanes with the scalar fallback.
-          Span<float> padded = stackalloc float[Vector<float>.Count];
-          padded.Fill(qWhenNoChildrenF);
-          qNoChildrenSpan.CopyTo(padded);
-          vQWhenNoChildren = new Vector<float>(padded);
-        }
+        vQUnvisited = new(children.QUnvisitedPerChild[i..]);
       }
-      else
-      {
-        vQWhenNoChildren = new Vector<float>(qWhenNoChildrenF);
-      }
-      Vector<float> vNInFlight = new(nInFlight[startOffset..]);
 
       Vector<float> vScore;
-      if (quncScoreBonus == null && quncUMultiplier == null)
+      if (!hasAdjustments)
       {
-        // Stock path: byte-identical kernel when the Q-uncertainty methods are inactive.
-        vScore = ComputeScoresSIMD(vW, vN, vP,
-                                   virtualLossMultiplierF, cpuctSqrtParentNF, uctDenominatorPower,
-                                   vQWhenNoChildren, vNInFlight);
+        vScore = ComputeScoresSIMD(vW, vN, vP, formula.VirtualLoss, exploration, formula.DenominatorPower, vQUnvisited, vNInFlight);
       }
       else
       {
-        // Adjustment arrays are guaranteed by the caller to extend a full vector past
-        // numChildren with neutral fill (0 bonus / 1 multiplier).
-        Vector<float> vBonus = quncScoreBonus != null
-            ? new Vector<float>(quncScoreBonus.AsSpan(startOffset)) : Vector<float>.Zero;
-        Vector<float> vUMult = quncUMultiplier != null
-            ? new Vector<float>(quncUMultiplier.AsSpan(startOffset)) : Vector<float>.One;
-        vScore = ComputeScoresSIMDQUnc(vW, vN, vP,
-                                       virtualLossMultiplierF, cpuctSqrtParentNF, uctDenominatorPower,
-                                       vQWhenNoChildren, vNInFlight, vUMult, vBonus);
+        Vector<float> vBonus = children.ScoreBonuses.IsEmpty ? Vector<float>.Zero : new Vector<float>(children.ScoreBonuses[i..]);
+        Vector<float> vUMultiplier = children.UMultipliers.IsEmpty ? Vector<float>.One : new Vector<float>(children.UMultipliers[i..]);
+        vScore = ComputeScoresSIMDQUnc(vW, vN, vP, formula.VirtualLoss, exploration, formula.DenominatorPower,
+                                       vQUnvisited, vNInFlight, vUMultiplier, vBonus);
       }
 
-      vScore.CopyTo(computedChildScores[startOffset..]);
-
-      blockCount++;
+      vScore.CopyTo(scores[i..]);
     }
+  }
+
+
+  /// <summary>
+  /// Computes the score of a single child, optionally as if it had additional visits in flight.
+  /// This is the definition of the score, the SIMD version calculates the same.
+  /// </summary>
+  private static float ChildScore(in ScoredChildren children, int index, int numAdditionalVisits, in ScoreFormula formula, float exploration)
+  {
+    float n = children.N[index];
+    float nInFlight = children.NInFlight[index] + numAdditionalVisits;
+    float nPlusNInFlight = n + nInFlight;
+    float denominator = 1 + formula.DenominatorPower switch
+    {
+      1.0f => nPlusNInFlight,
+      0.5f => MathF.Sqrt(nPlusNInFlight),
+      _ => MathF.Pow(nPlusNInFlight, formula.DenominatorPower)
+    };
+
+    float q;
+    if (n > 0)
+    {
+      // Each in-flight visit counts as having returned the virtual loss value.
+      q = (nInFlight * formula.VirtualLoss - children.W[index]) / nPlusNInFlight;
+    }
+    else
+    {
+      // Unvisited: in-flight visits may lower Q below the FPU but never raise it (see ComputeScoresSIMD).
+      q = children.QUnvisited(index, in formula);
+      q = nInFlight > 0 ? MathF.Min(q, formula.VirtualLoss) : q;
+    }
+
+    float u = children.P[index] * exploration / denominator;
+    return u * children.UMultiplier(index) + q + children.ScoreBonus(index);
   }
 
 
@@ -497,103 +460,6 @@ This changes selection behavior even when ACTION_ENABLED is not defined and adds
       denominator = Avx.Divide(denominator, vUAdj);
     }
 #endif
-
-  #region Non-SIMD versions
-
-  /// <summary>
-  /// Direct C# version of ComputeChildScores without use of SIMD.
-  /// About 60% as fast as the AVX version.
-  /// </summary>
-  private unsafe static void ComputeChildScoresNonSIMD(GatheredChildStats childStats,
-                                                       int numChildren,
-                                                       double qWhenNoChildren, float[] qWhenNoChildrenPerChild,
-                                                       double virtualLossMultiplier, Span<float> computedChildScores,
-                                                       double cpuctSqrtParentN, double uctDenominatorPower,
-                                                       float[] quncScoreBonus = null, float[] quncUMultiplier = null)
-  {
-    ComputeScoresNonSIMD(numChildren, childStats.W.Span, childStats.N.Span,
-                         childStats.P.Span, childStats.A.Span,
-                         virtualLossMultiplier, cpuctSqrtParentN, uctDenominatorPower,
-                         qWhenNoChildren, qWhenNoChildrenPerChild,
-                         childStats.NInFlightAdjusted.Span, computedChildScores,
-                         quncScoreBonus, quncUMultiplier);
-  }
-
-
-  private static void ComputeScoresNonSIMD(int numScores, Span<float> vW, Span<float> vN, Span<float> vP, Span<float> vA,
-                                           double virtualLossMultiplier,
-                                           double cpuctSqrtParentN,
-                                           double uctDenominatorPower,
-                                           double qWhenNoChildren, float[] qWhenNoChildrenPerChild,
-                                           Span<float> vNInFlight,
-                                           Span<float> outputVScore,
-                                           float[] quncScoreBonus = null, float[] quncUMultiplier = null)
-  {
-    // Kept in float to mirror the SIMD kernel exactly (this path is a debug/fallback alternative
-    // to it, selected by ENABLE_SIMD_CALCS or absence of hardware acceleration).
-    float virtualLossMultiplierF = (float)virtualLossMultiplier;
-    float cpuctSqrtParentNF = (float)cpuctSqrtParentN;
-    float qWhenNoChildrenF = (float)qWhenNoChildren;
-
-    for (int i = 0; i < numScores; i++)
-    {
-      float nPlusNInFlight = vN[i] + vNInFlight[i];
-      float _denominator;
-      if (uctDenominatorPower == 1.0f)
-      {
-        _denominator = nPlusNInFlight;
-      }
-      else if (uctDenominatorPower == 0.5f)
-      {
-        _denominator = MathF.Sqrt(nPlusNInFlight);
-      }
-      else
-      {
-        _denominator = MathF.Pow(nPlusNInFlight, (float)uctDenominatorPower);
-      }
-
-      float _vQ;
-      float _vLossContrib = vNInFlight[i] * virtualLossMultiplierF;
-      if (vN[i] > 0)
-      {
-        _vQ = (_vLossContrib - vW[i]) / nPlusNInFlight;
-      }
-      else
-      {
-        // Unvisited: in-flight visits may lower Q below the FPU but never raise it (see ComputeScoresSIMD).
-        float thisQWhenNoChildren = qWhenNoChildrenPerChild != null ? qWhenNoChildrenPerChild[i] : qWhenNoChildrenF;
-        _vQ = vNInFlight[i] > 0 ? MathF.Min(thisQWhenNoChildren, virtualLossMultiplierF) : thisQWhenNoChildren;
-      }
-
-      // [Experimental action blending, superseded by FPUType.ActionHead mode]
-      // if (i > 0 && vN[i] == 0 && actionHeadSelectionWeight != 0)
-      // {
-      //   double aDiff = vA[i] - vA[0];
-      //   _vQ = Math.Max(_vQ, vA[i] + 0.10f);
-      // }
-
-      // U
-      float _vUNumerator = vP[i] * cpuctSqrtParentNF;
-      float _vDenominator = 1 + _denominator;
-      float _vU = _vUNumerator / _vDenominator;
-
-      // Optional Q-uncertainty adjustments (M4 multiplies U; M1/M2/M3 add to the score).
-      if (quncUMultiplier != null)
-      {
-        _vU *= quncUMultiplier[i];
-      }
-      float _vScore = _vU + _vQ;
-      if (quncScoreBonus != null)
-      {
-        _vScore += quncScoreBonus[i];
-      }
-
-      outputVScore[i] = _vScore;
-    }
-  }
-
-  #endregion
-
 
   #region Platform-agnostic
 

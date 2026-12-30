@@ -14,10 +14,12 @@
 #region Using directives
 
 using System;
+using System.Numerics;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 
 using Ceres.Base.DataType;
+using Ceres.Chess.MoveGen;
 
 #endregion
 
@@ -225,6 +227,112 @@ namespace Ceres.Chess.NNEvaluators.Ceres.TPG
     }
 
     static bool haveWarned = false;
+
+    /// <summary>
+    /// Piece type (as in the piece encoding: 1 to 6 for the side to move, 7 to 12 for the opponent, 0 if none)
+    /// by piece code of MGPosition, first if white is the side to move, then if black is.
+    /// </summary>
+    static ReadOnlySpan<byte> PieceEncodingIndices => [0, 1, 3, 0, 4, 2, 5, 6, 0,  7, 9, 0, 10,  8, 11, 12,
+                                                       0, 7, 9, 0, 10, 8, 11, 12, 0, 1, 3, 0, 4, 2, 5, 6];
+
+
+    /// <summary>
+    /// Writes the records of all squares directly from the bitboards of the current and prior positions.
+    /// (WritePosPieces gives the same result, but needs positions of type Position in the perspective of the side to move,
+    /// which take much longer to produce than the records.)
+    /// </summary>
+    /// <param name="positions"></param>
+    /// <param name="slotPositions">for each history slot (beginning with the current position) the index of the position it shows</param>
+    /// <param name="slotReversed">for each history slot if sides are exchanged and ranks mirrored</param>
+    /// <param name="useEnPassant">if en passant rights are to be shown</param>
+    /// <param name="squareRecords"></param>
+    /// <param name="pliesSinceLastPieceMoveBySquare"></param>
+    /// <param name="emitPlySinceLastMovePerSquare"></param>
+    /// <param name="qNegativeBlunders"></param>
+    /// <param name="qPositiveBlunders"></param>
+    static internal unsafe void WriteFromHistory(ReadOnlySpan<MGPosition> positions, ReadOnlySpan<int> slotPositions, ReadOnlySpan<bool> slotReversed,
+                                                 bool useEnPassant,
+                                                 Span<TPGSquareRecord> squareRecords,
+                                                 ReadOnlySpan<byte> pliesSinceLastPieceMoveBySquare,
+                                                 bool emitPlySinceLastMovePerSquare,
+                                                 float qNegativeBlunders, float qPositiveBlunders)
+    {
+      ref readonly MGPosition current = ref positions[slotPositions[0]];
+      bool isBlack = slotReversed[0];
+
+      // Everything which is the same for all squares, and no pieces.
+      const byte ONE = (byte)ByteScaled.SCALING_FACTOR;
+      TPGSquareRecord common = default;
+      for (int k = 0; k < NUM_HISTORY_POS; k++)
+      {
+        common.pieceTypeHistoryAllHistoryPositions[k * NUM_BYTES_PER_HISTORY_PLANE] = ONE;
+        // (see WritePosPieces about the maximum value of 1)
+        common.historyRepetitionCounts[k] = positions[slotPositions[k]].RepetitionCount > 0 ? ONE : (byte)0;
+      }
+      common.CanOO.Value = (isBlack ? current.BlackCanCastle : current.WhiteCanCastle) ? 1 : 0;
+      common.CanOOO.Value = (isBlack ? current.BlackCanCastleLong : current.WhiteCanCastleLong) ? 1 : 0;
+      common.OpponentCanOO.Value = (isBlack ? current.WhiteCanCastle : current.BlackCanCastle) ? 1 : 0;
+      common.OpponentCanOOO.Value = (isBlack ? current.WhiteCanCastleLong : current.BlackCanCastleLong) ? 1 : 0;
+      common.Move50Count.Value = TPGRecordEncoding.Move50CountEncoded(current.Rule50Count);
+      common.QNegativeBlunders.Value = Math.Min(ByteScaled.MAX_VALUE, qNegativeBlunders);
+      common.QPositiveBlunders.Value = Math.Min(ByteScaled.MAX_VALUE, qPositiveBlunders);
+      if (emitPlySinceLastMovePerSquare)
+      {
+        // A reasonable default (see also NNEvaluator.ApplyPlySinceLastMoveTransformationToTPGBuffer).
+        common.PlySinceLastMove.Value = TPGRecordEncoding.PliesSinceLastMoveEncoded(TPGRecordEncoding.DEFAULT_PLIES_SINCE_LAST_PIECE_MOVED_IF_STARTPOS);
+      }
+
+      fixed (TPGSquareRecord* records = squareRecords)
+      {
+        for (int square = 0; square < 64; square++)
+        {
+          records[square] = common;
+          records[square].rankEncoding[square / 8] = ONE;
+          records[square].fileEncoding[square % 8] = ONE;
+        }
+
+        int enPassantFile = -1;
+        for (int k = 0; k < NUM_HISTORY_POS; k++)
+        {
+          ref readonly MGPosition position = ref positions[slotPositions[k]];
+          ReadOnlySpan<byte> encodingIndices = PieceEncodingIndices.Slice(slotReversed[k] ? 16 : 0, 16);
+
+          // Squares of MGPosition are numbered from H1 to A8. If reversed, also mirror the ranks.
+          int squareMask = slotReversed[k] ? 0b111_111 : 0b000_111;
+          for (ulong occupied = position.A | position.B | position.C; occupied != 0; occupied &= occupied - 1)
+          {
+            int bit = BitOperations.TrailingZeroCount(occupied);
+            int square = bit ^ squareMask;
+            int pieceCode = (int)((position.A >> bit) & 1 | ((position.B >> bit) & 1) << 1
+                                | ((position.C >> bit) & 1) << 2 | ((position.D >> bit) & 1) << 3);
+            int encodingIndex = encodingIndices[pieceCode];
+            if (encodingIndex != 0)
+            {
+              byte* pieceEncoding = records[square].pieceTypeHistoryAllHistoryPositions + k * NUM_BYTES_PER_HISTORY_PLANE;
+              pieceEncoding[0] = 0;
+              pieceEncoding[encodingIndex] = ONE;
+            }
+            else if (k == 0)
+            {
+              enPassantFile = square % 8; // the square passed by the pawn
+            }
+          }
+        }
+
+        if (useEnPassant && enPassantFile >= 0)
+        {
+          const int EN_PASSANT_RANK = 4;
+          const int OPPONENT_PAWN = 7;
+          ref TPGSquareRecord pawnRecord = ref records[8 * EN_PASSANT_RANK + enPassantFile];
+          if (pawnRecord.pieceTypeHistoryAllHistoryPositions[OPPONENT_PAWN] == 0)
+          {
+            throw new Exception("Internal error, en passant rights were present but no opponent pawn was found where expected");
+          }
+          pawnRecord.IsEnPassant.Value = 1;
+        }
+      }
+    }
+
 
     static internal unsafe void WritePosPieces(in Position pos,
                                                in Position historyPos1,

@@ -167,6 +167,15 @@ namespace Ceres.Chess.NNEvaluators.CNET
 
 
     /// <inheritdoc/>
+    public void SetInputBuffer(byte[] buffer, int numBytes) => SetInputBuffer(buffer, numBytes, false);
+
+    /// <summary>
+    /// See CNETEngine.SetInputBuffer.
+    /// </summary>
+    internal bool SetInputBuffer(byte[] buffer, int numBytes, bool isRegistered) => engine.SetInputBuffer(buffer, numBytes, isRegistered);
+
+
+    /// <inheritdoc/>
     public void ProcessBytesWithHandler(byte[] input, int totalPositions, SubBatchOutputHandler handler) => ProcessPart(input, 0, totalPositions, handler);
 
 

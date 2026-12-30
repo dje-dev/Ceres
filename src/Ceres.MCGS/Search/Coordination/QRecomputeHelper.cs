@@ -105,6 +105,7 @@ internal static class QRecomputeHelper
           edge.QChild = ProbeGraft.ProbeStamps.ProjectChildQ(childNode, childNode.Q);
           edge.IsStale = false;
         }
+        edge.ChildMeanWeightRaw = edge.ChildNode.NodeRef.MeanWeightRaw;
       }
 
       // Child Q is stored from the child's perspective, so negate it for the parent.

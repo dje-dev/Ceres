@@ -580,56 +580,32 @@ namespace Ceres.Chess.NNEvaluators.Ceres.TPG
       int numPositions = history.NumPositions;
       Debug.Assert(numPositions >= 1 && numPositions <= MGPositionHistoryCompact.MAX_POSITIONS);
 
-      ReadOnlySpan<MGPosition> mgPositions = history.Positions;
-      Span<Position> historyPositions = stackalloc Position[MGPositionHistoryCompact.MAX_POSITIONS];
-
-      for (int k = 0; k < numPositions; k++)
+      // Which position each slot shows, and if it is reversed (sides exchanged and ranks mirrored), see above.
+      Span<int> slotPositions = stackalloc int[MGPositionHistoryCompact.MAX_POSITIONS];
+      Span<bool> slotReversed = stackalloc bool[MGPositionHistoryCompact.MAX_POSITIONS];
+      ReadOnlySpan<MGPosition> positions = history.Positions;
+      for (int k = 0; k < MGPositionHistoryCompact.MAX_POSITIONS; k++)
       {
-        Position pos = MGChessPositionConverter.PositionFromMGChessPosition(in mgPositions[numPositions - 1 - k],
-                                                                            includeRepetitionCount: true);
-
-        if (k == 0 && numPositions == 1 && pos.MiscInfo.EnPassantRightsPresent)
+        if (k > 0 && !includeHistory)
         {
-          // The legacy path derives en passant for the current position by diffing against the
-          // prior history board; with no real prior board it always yields no-en-passant.
-          // Deliberately preserve that behavior (dropping the en passant right).
-          PositionMiscInfo cleared = new PositionMiscInfo(pos.MiscInfo.WhiteCanOO, pos.MiscInfo.WhiteCanOOO,
-                                                          pos.MiscInfo.BlackCanOO, pos.MiscInfo.BlackCanOOO,
-                                                          pos.MiscInfo.SideToMove, pos.MiscInfo.Move50Count,
-                                                          pos.MiscInfo.RepetitionCount, pos.MiscInfo.MoveNum,
-                                                          PositionMiscInfo.EnPassantFileIndexEnum.FileNone,
-                                                          pos.MiscInfo.RookInfo);
-          pos.SetMiscInfo(cleared);
-          pos.SetShortHash();
+          slotPositions[k] = slotPositions[0];
+          slotReversed[k] = slotReversed[0];
         }
-
-        // Put position in same perspective as final position (slot 0), alternating by parity.
-        if (pos.IsWhite != (k % 2 == 0))
+        else if (k < numPositions)
         {
-          pos = pos.Reversed;
+          slotPositions[k] = numPositions - 1 - k;
+          slotReversed[k] = positions[slotPositions[k]].BlackToMove == (k % 2 == 0);
         }
-
-        historyPositions[k] = pos;
-      }
-
-      for (int k = numPositions; k < MGPositionHistoryCompact.MAX_POSITIONS; k++)
-      {
-        historyPositions[k] = history.FillInHistory ? historyPositions[numPositions - 1]
-                                                    : historyPositions[k - 1].Reversed;
-      }
-
-      if (!includeHistory)
-      {
-        for (int k = 1; k < MGPositionHistoryCompact.MAX_POSITIONS; k++)
+        else
         {
-          historyPositions[k] = historyPositions[0];
+          slotPositions[k] = 0;
+          slotReversed[k] = slotReversed[k - 1] != !history.FillInHistory;
         }
       }
 
-      TPGSquareRecord.WritePosPieces(in historyPositions[0], in historyPositions[1], in historyPositions[2], in historyPositions[3],
-                                     in historyPositions[4], in historyPositions[5], in historyPositions[6], in historyPositions[7],
-                                     squares, pliesSinceLastPieceMoveBySquare, emitPlySinceLastMovePerSquare,
-                                     qNegativeBlunders, qPositiveBlunders);
+      TPGSquareRecord.WriteFromHistory(positions, slotPositions, slotReversed, useEnPassant: numPositions > 1,
+                                       squares, pliesSinceLastPieceMoveBySquare, emitPlySinceLastMovePerSquare,
+                                       qNegativeBlunders, qPositiveBlunders);
 
 #if DEBUG
       // Permanent sampled cross-check (~1/1000 positions): recompute via the legacy

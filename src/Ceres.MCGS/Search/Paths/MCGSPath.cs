@@ -145,6 +145,13 @@ public partial class MCGSPath : IEquatable<MCGSPath>, IComparable<MCGSPath>
   /// </summary>
   internal int InnerSearchStartDepth;
 
+  /// <summary>
+  /// While the path belongs to a list of paths to be continued (see PendingDescents): the next path in the list
+  /// and the number of visits to be made with this one.
+  /// </summary>
+  internal MCGSPath NextPending;
+  internal int NumVisitsPending;
+
   #endregion
 
   /// <summary>
@@ -174,6 +181,8 @@ public partial class MCGSPath : IEquatable<MCGSPath>, IComparable<MCGSPath>
     PendingResumptionNextSlotToUse = default;
     InnerSearchStartNode = default;
     InnerSearchStartDepth = default;
+    NextPending = default;
+    NumVisitsPending = default;
     // Note: PlySinceLastMove and PlySinceLastMoveTemp are NOT reset here.
     // They are value types that are re-populated when the path is initialized in ExtendPathsRecursively.
     // Their contents are overwritten when Engine.NeedsPlySinceLastMove is true.

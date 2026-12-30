@@ -183,7 +183,7 @@ public partial class MCGSIterator
       {
         Engine.Select.ExtendPathForcedChild(this, spec.ParentNode, spec.ChildIndex, spec.NumVisits);
       }
-      Engine.SelectWorkerPools[IteratorID]?.WaitAll();
+      SelectHelpers.WaitAll();
       Engine.Coordinator.ExitSelect(IteratorID, thisBatchID);
 
       if (PathsSet.Paths.Count == 0)

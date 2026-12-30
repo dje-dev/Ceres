@@ -79,25 +79,6 @@ public static class MCGSParamsFixed
   public static readonly bool PrefetchBackupLookahead = System.Environment.GetEnvironmentVariable("CERES_PREFETCH_BACKUP") != "0";
 
   /// <summary>
-  /// If the select phase processes pending descents in breadth first (rather than depth first) order.
-  ///
-  /// Descending a line which is not in cache is a chain of dependent misses at each level (node, edge
-  /// headers, edges) which nothing can be overlapped with if the line is followed all the way down before
-  /// starting the next. With the pending descents in a queue the data for those
-  /// a few positions from the front can be prefetched while others are processed.
-  ///
-  /// The order in which paths are extended changes, but only in ways
-  /// which also arise if the select phase uses multiple threads (CERES_INTERLEAVED_SELECT=1 enables).
-  /// </summary>
-  public static readonly bool InterleavedSelect = System.Environment.GetEnvironmentVariable("CERES_INTERLEAVED_SELECT") == "1";
-
-  /// <summary>
-  /// Number of positions from the front of the queue at which edges are prefetched (with InterleavedSelect).
-  /// </summary>
-  public static readonly int InterleavedSelectPrefetchDistance
-    = int.Parse(System.Environment.GetEnvironmentVariable("CERES_INTERLEAVED_DISTANCE") ?? "3");
-
-  /// <summary>
   /// If the coordination of multiple paths passing through one path visit during backup uses a lock within
   /// the visit itself (and none at all for the majority of visits, used by a single path), rather than the
   /// lock of the associated graph node. The latter requires an additional cache line in exclusive state,
@@ -255,7 +236,7 @@ public static class MCGSParamsFixed
 
   public const bool LARGE_HARDWARE_CONFIG = true;
 
-  public const bool TRACK_NODE_EDGE_UNCERTAINTY = false; // methodology is problematic due to aggregated backups
+  public const bool TRACK_NODE_EDGE_UNCERTAINTY = false; // methodology is problematic due to aggregated backups (edges no longer have a field for it)
 
   /// <summary>
   /// If true, after every search completes the engine automatically emits the full search
@@ -343,9 +324,6 @@ public static class MCGSParamsFixed
   /// but only actually committed incrementally as the search tree grows.
   /// </summary>
   public const bool STORAGE_USE_INCREMENTAL_ALLOC = GraphStoreConfig.STORAGE_USE_INCREMENTAL_ALLOC;
-
-  public const int PARALLEL_SELECT_NUM_INITIAL_WORKERS = 4;
-  public const int PARALLEL_SELECT_NUM_WORKERS_GROWTH_INCREMENT = 2;
 
 
   // **************************************

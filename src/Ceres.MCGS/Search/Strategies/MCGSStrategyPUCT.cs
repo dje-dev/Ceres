@@ -714,16 +714,14 @@ public sealed class MCGSStrategyPUCT : MCGSSelectBackupStrategyBase
 
     double deltaQ = newQChild - edge.Q;
 
-    if (MCGSParamsFixed.TRACK_NODE_EDGE_UNCERTAINTY)
-    {
-      double priorMean = edge.N <= 1 ? newQChild : edge.Q; // first point is just the new sample
-      edge.AddUpdateSample(priorMean, newQChild);
-    }
-
     // edge.N is the per-edge visit count (visits along this path to the child).  It is
     // never overwritten with child.N.
     edge.N += deltaN;
     edge.QChild = newQChild;
+    if (edge.Type == GEdgeStruct.EdgeType.ChildEdge)
+    {
+      edge.ChildMeanWeightRaw = edge.ChildNode.NodeRef.MeanWeightRaw;
+    }
 
     // Maintain the history-sensitive-draw kind sentinel in tandem with N on terminal
     // drawn edges (NDrawByRepetition was set nonzero at creation for repetition/50-move

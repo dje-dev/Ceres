@@ -73,6 +73,12 @@ public interface INNEnginePool : IDisposable
   /// </summary>
   int MaxPositionsWithoutWaiting => 0;
 
+  /// <summary>
+  /// Called when the evaluator has allocated the array (as pinned) in whose first numBytes bytes it will pass
+  /// inputs consisting of bytes. The engine may then have the device read from it directly. No batch is in progress.
+  /// </summary>
+  void SetInputBuffer(byte[] buffer, int numBytes) { }
+
   void Process(Half[] input, Half[] output, int totalPositions);
   void ProcessBytes(byte[] input, Half[] output, int totalPositions);
 

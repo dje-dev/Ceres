@@ -135,12 +135,11 @@ public record ParamsSearchExecution
   public float DualIteratorAlternateCollisionFraction = 0.25f;
 
   /// <summary>
-  /// Level above which separate threads are spawned for selecting nodes. 
+  /// The select phase is shared among several threads (see MCGSSelect.ContinueDescents). A piece of
+  /// work given to another thread has at least this number of visits.
   /// Use int.MaxValue to disable.
-  /// Note that this value may be adjusted downward somewhat
-  /// dynamically at runtime if graph size is very large.
   /// </summary>
-  public int SelectOperationParallelThresholdNumVisits = 18;
+  public int SelectOperationParallelThresholdNumVisits = 8;
 
  /// <summary>
   /// If the initialization of policies in tree nodes (after retrieval from NN)

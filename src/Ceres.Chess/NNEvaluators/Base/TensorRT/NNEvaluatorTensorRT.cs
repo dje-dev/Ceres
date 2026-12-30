@@ -764,7 +764,13 @@ public class NNEvaluatorTensorRT : NNEvaluator
 
     if (NetType == ONNXNetExecutor.NetTypeEnum.TPG)
     {
-      squareByteBuffer = new byte[inputBuffersCapacity * 64 * TPGRecord.BYTES_PER_SQUARE_RECORD];
+      // One page more than used, because the used parts of the arrays of several evaluators must not share a page (see CNETDriver.TryRegisterPinned).
+      int numBytes = inputBuffersCapacity * 64 * TPGRecord.BYTES_PER_SQUARE_RECORD;
+      squareByteBuffer = GC.AllocateArray<byte>(numBytes + Environment.SystemPageSize, pinned: true);
+      if (useByteInputs)
+      {
+        pool.SetInputBuffer(squareByteBuffer, numBytes);
+      }
     }
 
     if (!useByteInputs)

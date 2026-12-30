@@ -43,7 +43,6 @@ using Ceres.MCGS.Search.Phases.Backup;
 using Ceres.MCGS.Search.Phases.Evaluation;
 using Ceres.MCGS.Search.Strategies;
 using Microsoft.Extensions.Logging;
-using static Ceres.MCGS.Search.Phases.MCGSSelect;
 
 #endregion
 
@@ -144,11 +143,9 @@ public partial class MCGSEngine
   MCGSIterator iterator0;
   MCGSIterator iterator1;
 
-  public WorkerPool<ExtendPathsWorkerInfo>[] SelectWorkerPools;
-
   /// <summary>
   /// Working storage of the iterators, owned by the caller (typically the game engine)
-  /// and therefore reused across successive searches (indexed by iterator ID as is SelectWorkerPools).
+  /// and therefore reused across successive searches (indexed by iterator ID).
   /// Null if the caller does not supply it (in which case new storage is created for each iterator).
   /// </summary>
   public MCGSIteratorBuffers[] IteratorBuffers;
@@ -177,7 +174,6 @@ public partial class MCGSEngine
   /// <param name="manager">The MCGSManager that owns this engine</param>
   /// <param name="graph">The search graph</param>
   public MCGSEngine(MCGSManager manager,
-                    WorkerPool<ExtendPathsWorkerInfo>[] selectWorkerPools,
                     Graph graph,
                     GraphRootToSearchRootNodeInfo[] searchRootPathFromGraphRoot,
                     MCGSIteratorBuffers[] iteratorBuffers = null)
@@ -201,7 +197,6 @@ public partial class MCGSEngine
     Graph = graph;
     Graph.PTBMaxRepDrawFraction = manager.ParamsSearch.PseudoTranspositionBlendingMaxRepDrawFraction;
     Strategy = new MCGSStrategyPUCT(this);
-    SelectWorkerPools = selectWorkerPools;
     IteratorBuffers = iteratorBuffers;
     QRecalculator = new BottomUpQRecalculator(this);
     QPropagator = new SelectiveQPropagator(this);
@@ -429,19 +424,6 @@ public partial class MCGSEngine
        && !Manager.ExternalStopRequested;
   }
 
-  internal WorkerPool<ExtendPathsWorkerInfo> GetWorkerPool(int iteratorID)
-  {
-    if (SelectWorkerPools[iteratorID] == null
-     && Manager.ParamsSearch.Execution.SelectOperationParallelThresholdNumVisits < int.MaxValue)
-    {
-      // TODO: size this based on expected search length
-      SelectWorkerPools[iteratorID] = new(MCGSParamsFixed.PARALLEL_SELECT_NUM_INITIAL_WORKERS,
-                                          MCGSParamsFixed.PARALLEL_SELECT_NUM_WORKERS_GROWTH_INCREMENT,
-                                          null, "MCGSPathSelect");
-    }
-    return SelectWorkerPools[iteratorID];
-  }
-
 
   /// <summary>
   /// Returns the working storage to be used by the iterator with specified ID,
@@ -473,6 +455,10 @@ public partial class MCGSEngine
     const bool DEBUG_MODE = false;
 
     Manager.RootNWhenSearchStarted = SearchRootNode.N;
+
+    // If batches are evaluated quickly, the phases of the search follow each other at short intervals.
+    const float MAX_SECONDS_SHORT_BATCH = 0.006f;
+    using WorkerTeam.StayAwakeScope scope = WorkerTeam.StayAwake(MaxBatchSizeForNet < MAX_SECONDS_SHORT_BATCH * cachedNPSPerDevice * cachedNumDevicesInEvaluator);
 
     numVisitsInFlight = 0;
     startedOverlapping = false;

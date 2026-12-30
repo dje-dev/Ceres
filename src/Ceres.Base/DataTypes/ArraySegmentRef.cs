@@ -16,6 +16,7 @@
 using System;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Threading;
 using Ceres.Base.DataTypes;
 
 #endregion
@@ -122,7 +123,9 @@ public record struct ArraySegmentRef<T> where T : struct
     // Copy existing data to the new segment.
     Span.CopyTo(bigger.Span);
 
-    startIndex = bigger.startIndex;
+    // Other threads may be reading items which already existed. They must not
+    // see the new location before the copies (the order of writes is not guaranteed on ARM64).
+    Volatile.Write(ref startIndex, bigger.startIndex);
     numItemsAllocated = bigger.numItemsAllocated;
   }
 }

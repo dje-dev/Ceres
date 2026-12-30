@@ -1532,7 +1532,9 @@ public unsafe partial class Graph : IDisposable
         {
           GNode childNode = new GNode(node.Graph, refEdge.ChildNodeIndex);
           refEdge.QChild = Ceres.MCGS.Search.ProbeGraft.ProbeStamps.ProjectChildQ(childNode, childNode.Q);
+          refEdge.ChildMeanWeightRaw = childNode.NodeRef.MeanWeightRaw;
           refEdge.IsStale = false;
+          stats.AnyEdgeRefreshed = true;
         }
 
         p[i] = refEdge.P;

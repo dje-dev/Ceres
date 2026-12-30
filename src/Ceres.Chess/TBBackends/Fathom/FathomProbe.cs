@@ -46,6 +46,7 @@ using System.IO;
 using System.IO.MemoryMappedFiles;
 using System.Runtime.CompilerServices;
 using System.Text;
+using System.Threading;
 using Ceres.Base.Misc;
 using Ceres.Base.OperatingSystem;
 using Ceres.Chess.NNEvaluators.LC0DLL;
@@ -1477,7 +1478,10 @@ namespace Ceres.Chess.TBBackends.Fathom
       if (IntBool(data[0] & 0x80))
       {
         PairsDataPtr dEmpty = new PairsDataPtr(0);
-        allocatedPairsData.Add(dEmpty);
+        lock (allocatedPairsData)
+        {
+          allocatedPairsData.Add(dEmpty);
+        }
         ref PairsData refPDEmpty = ref dEmpty.Ref;
         refPDEmpty.idxBits = 0;
         refPDEmpty.constValue[0] = type == (int)WDL.WDL ? data[1] : (byte)0;
@@ -1502,7 +1506,10 @@ namespace Ceres.Chess.TBBackends.Fathom
       extraBytes += sizeof(ulong);
 
       PairsDataPtr d = new PairsDataPtr(extraBytes);
-      allocatedPairsData.Add(d);
+      lock (allocatedPairsData) // synchronized for the same reason as mappedTableFiles
+      {
+        allocatedPairsData.Add(d);
+      }
       ref PairsData refPD = ref d.Ref;
       //    d = (struct PairsData*)malloc(sizeof(struct PairsData) +h * sizeof(uint64_t) + numSyms);
 
@@ -1823,7 +1830,8 @@ namespace Ceres.Chess.TBBackends.Fathom
         return 0;
       }
 
-      if (!be.initialized[type])
+      // (The flag must not become visible to other threads before the table itself, which ARM64 would allow.)
+      if (!Volatile.Read(ref be.initialized[type]))
       {
         string str = prt_str(in pos, be.key != key);
 
@@ -1839,7 +1847,7 @@ namespace Ceres.Chess.TBBackends.Fathom
             }
             else
             {
-              be.initialized[type] = true;
+              Volatile.Write(ref be.initialized[type], true);
             }
           }
         }

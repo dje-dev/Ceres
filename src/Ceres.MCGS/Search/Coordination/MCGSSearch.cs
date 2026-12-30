@@ -36,7 +36,6 @@ using Ceres.MCGS.Search.Paths;
 using Ceres.MCGS.Search.Phases.Evaluation;
 
 using static Ceres.MCGS.Search.Coordination.MCGSManager;
-using static Ceres.MCGS.Search.Phases.MCGSSelect;
 
 #endregion
 
@@ -115,7 +114,6 @@ public partial class MCGSSearch
   /// </summary>
   /// <param name="nnEvaluators"></param>
   /// <param name="graphToPossiblyReuse"></param>
-  /// <param name="selectWorkerPools"></param>
   /// <param name="iteratorBuffers">caller-owned per-iterator working storage, reused across searches</param>
   /// <param name="reusableNNBatches">caller-owned per-evaluator neural network input batches, reused across searches</param>
   /// <param name="paramsSelect"></param>
@@ -140,7 +138,6 @@ public partial class MCGSSearch
 
   public void Search(NNEvaluatorSet nnEvaluators,
                      Graph graphToPossiblyReuse,
-                     WorkerPool<ExtendPathsWorkerInfo>[] selectWorkerPools,
                      MCGSIteratorBuffers[] iteratorBuffers,
                      EncodedPositionBatchFlat[] reusableNNBatches,
                      ParamsSelect paramsSelect,
@@ -428,7 +425,7 @@ As a workaround, EvaluatorSygyzy will just return as if no hit.
     // which case a fresh graph was constructed just above).
     graphToUse.ProbeStampKappa = paramsSelect.TPS_ProbeStampKappa;
 
-    Manager.Engine = new MCGSEngine(Manager, selectWorkerPools, graphToUse, searchRootPathFromGraphRoot == null ? []
+    Manager.Engine = new MCGSEngine(Manager, graphToUse, searchRootPathFromGraphRoot == null ? []
                                                                                               : [.. searchRootPathFromGraphRoot],
                                     iteratorBuffers);
 

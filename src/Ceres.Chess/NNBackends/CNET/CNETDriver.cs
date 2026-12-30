@@ -131,6 +131,8 @@ namespace Ceres.Chess.NNBackends.CNET
     static readonly delegate* unmanaged<ulong, byte, nuint, int> cuMemsetD8 = (delegate* unmanaged<ulong, byte, nuint, int>)Function("cuMemsetD8_v2");
     static readonly delegate* unmanaged<IntPtr*, nuint, uint, int> cuMemHostAlloc = (delegate* unmanaged<IntPtr*, nuint, uint, int>)Function("cuMemHostAlloc");
     static readonly delegate* unmanaged<IntPtr, int> cuMemFreeHost = (delegate* unmanaged<IntPtr, int>)Function("cuMemFreeHost");
+    static readonly delegate* unmanaged<void*, nuint, uint, int> cuMemHostRegister = (delegate* unmanaged<void*, nuint, uint, int>)Function("cuMemHostRegister_v2");
+    static readonly delegate* unmanaged<void*, int> cuMemHostUnregister = (delegate* unmanaged<void*, int>)Function("cuMemHostUnregister");
     static readonly delegate* unmanaged<ulong, void*, nuint, int> cuMemcpyHtoD = (delegate* unmanaged<ulong, void*, nuint, int>)Function("cuMemcpyHtoD_v2");
     static readonly delegate* unmanaged<ulong, void*, nuint, IntPtr, int> cuMemcpyHtoDAsync = (delegate* unmanaged<ulong, void*, nuint, IntPtr, int>)Function("cuMemcpyHtoDAsync_v2");
     static readonly delegate* unmanaged<void*, ulong, nuint, IntPtr, int> cuMemcpyDtoHAsync = (delegate* unmanaged<void*, ulong, nuint, IntPtr, int>)Function("cuMemcpyDtoHAsync_v2");
@@ -189,13 +191,13 @@ namespace Ceres.Chess.NNBackends.CNET
       cuMemFree(address);
     }
 
+    const uint PORTABLE = 1; // host memory which is usable from every context
+
     /// <summary>
     /// Allocates host memory from which and to which the device can copy by itself.
     /// </summary>
     public static IntPtr AllocatePinned(long bytes)
     {
-      const uint PORTABLE = 1; // usable from every context
-
       using NoCaptureScope scope = new();
       IntPtr p;
       Check(cuMemHostAlloc(&p, (nuint)bytes, PORTABLE), $"cuMemHostAlloc ({bytes / 1_000_000} MB)");
@@ -207,6 +209,23 @@ namespace Ceres.Chess.NNBackends.CNET
     {
       using NoCaptureScope scope = new();
       cuMemFreeHost(p);
+    }
+
+    /// <summary>
+    /// Makes existing host memory (which must not move) such that the device can copy from it by itself. Works only once
+    /// for the same memory (but then for all devices), and it must not share a page with other memory for which this was done.
+    /// </summary>
+    /// <returns>if successful (not every platform supports this)</returns>
+    public static bool TryRegisterPinned(IntPtr p, long bytes)
+    {
+      using NoCaptureScope scope = new();
+      return cuMemHostRegister((void*)p, (nuint)bytes, PORTABLE) == 0;
+    }
+
+    public static void UnregisterPinned(IntPtr p)
+    {
+      using NoCaptureScope scope = new();
+      cuMemHostUnregister((void*)p);
     }
 
     public static void CopyToDevice<T>(ulong to, ReadOnlySpan<T> from) where T : unmanaged

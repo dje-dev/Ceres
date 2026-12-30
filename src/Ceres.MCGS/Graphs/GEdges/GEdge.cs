@@ -249,11 +249,13 @@ public unsafe readonly struct GEdge : IEquatable<GEdge>
   }
 
   /// <summary>
-  /// Updates the standard deviation estimate with a new sample.
+  /// Mean weight per visit of the child when QChild was stored (see GEdgeStruct.ChildMeanWeightRaw).
   /// </summary>
-  /// <param name="mean"></param>
-  /// <param name="sample"></param>
-  public void AddUpdateSample(double mean, double sample)  => edgeStructPtr->StdDevEstimate.AddSample(mean, sample);
+  public ushort ChildMeanWeightRaw
+  {
+    readonly get => edgeStructPtr->ChildMeanWeightRaw;
+    set => edgeStructPtr->ChildMeanWeightRaw = value;
+  }
 
   #endregion
 
@@ -408,12 +410,12 @@ public unsafe readonly struct GEdge : IEquatable<GEdge>
     {
       if (shortForm)
       {
-        ret += $" N={N:N0} Q={Q,5:F3} SD={edgeStructPtr->StdDevEstimate.RunningStdDev,5:F2} ";
+        ret += $" N={N:N0} Q={Q,5:F3} ";
 
       }
       else
       {
-        ret += $" P={P * 100.0f,6:F2}% A={ActionV,5:F3} N={N:N0} ND={NDrawByRepetition:N0} Q={Q,5:F3}{qPrefix} QC={QChild,5:F3} SD={edgeStructPtr->StdDevEstimate.RunningStdDev,5:F2} UV={UncertaintyV,3:F2} UP={UncertaintyP,3:F2} ";
+        ret += $" P={P * 100.0f,6:F2}% A={ActionV,5:F3} N={N:N0} ND={NDrawByRepetition:N0} Q={Q,5:F3}{qPrefix} QC={QChild,5:F3} UV={UncertaintyV,3:F2} UP={UncertaintyP,3:F2} ";
       }
 
       ret += $" InFl={NumInFlight0}/{NumInFlight1} ";

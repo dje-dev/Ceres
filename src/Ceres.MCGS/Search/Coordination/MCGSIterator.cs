@@ -82,6 +82,12 @@ public partial class MCGSIterator : IDisposable
   public readonly MCGSPathsSet PathsSet;
 
   /// <summary>
+  /// Continues descents of the selection phase on other threads (argument and number: the
+  /// first MCGSPath of a list of PendingDescents, and their visits).
+  /// </summary>
+  internal readonly WorkerTeamGroup SelectHelpers;
+
+  /// <summary>
   /// Mode to be used for the backup phase of the current batch.
   /// </summary>
   public BackupMethodEnum BackupMode;
@@ -223,6 +229,7 @@ public partial class MCGSIterator : IDisposable
     IteratorID = iteratorID;
     EvaluatorNN = evaluatorNN;
     this.backupStrategy = new MCGSStrategyPUCT(engine);
+    SelectHelpers = new((path, numVisits) => Engine.Select.ContinueDescents(this, new PendingDescents((MCGSPath)path, numVisits)));
 
     PathMode = Manager.ParamsSearch.PathTranspositionMode;
 
@@ -679,7 +686,7 @@ public partial class MCGSIterator : IDisposable
     {
       Engine.Select.ExtendPathFromInnerNode(this, startNodes[i], 1);
     }
-    Engine.SelectWorkerPools[IteratorID]?.WaitAll();
+    SelectHelpers.WaitAll();
     Engine.Coordinator.ExitSelect(IteratorID, thisBatchID);
 
     if (PathsSet.Paths.Count == 0)
@@ -1123,8 +1130,7 @@ public partial class MCGSIterator : IDisposable
 
     Engine.Select.ExtendPathsRecursively(this, null, thisSelectSize);
 
-    // Wait for any spawned selection tasks to complete and then clear tasks list.
-    Engine.SelectWorkerPools[IteratorID]?.WaitAll();
+    SelectHelpers.WaitAll();
 
     if (MCGSParamsFixed.LOGGING_ENABLED)
     {

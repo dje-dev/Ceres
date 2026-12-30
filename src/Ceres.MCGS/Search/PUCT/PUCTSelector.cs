@@ -391,7 +391,7 @@ public static partial class PUCTSelector
     return new NodeSelectAccumulator(nToUse + stats.SumNVisited,
                                      (nToUse * (double)nodeRef.V) + -stats.SumWVisited,
                                      (nToUse * (double)nodeRef.DrawP) + stats.SumDVisited,
-                                     numVisitsAccepted);
+                                     numVisitsAccepted, stats.AnyEdgeRefreshed);
   }
 
 

@@ -54,7 +54,6 @@ using Ceres.MCGS.Search.Params;
 using Ceres.MCGS.Search.Paths;
 using Ceres.MCGS.Utils;
 using Ceres.MCGS.Visualization.AnalysisGraph;
-using static Ceres.MCGS.Search.Phases.MCGSSelect;
 
 #endregion
 
@@ -168,8 +167,6 @@ public class GameEngineCeresMCGSInProcess : GameEngine
   /// Optional list of moves to be forced to be made at each ply.
   /// </summary>
   public List<MGMove> ForcedMoves = null;
-
-  public WorkerPool<ExtendPathsWorkerInfo>[] SelectWorkerPools = new WorkerPool<ExtendPathsWorkerInfo>[2];
 
   /// <summary>
   /// Working storage of the iterators. Owned here (rather than by the per-search
@@ -1067,7 +1064,7 @@ public class GameEngineCeresMCGSInProcess : GameEngine
 
     ResolveProbeSourceIfNeeded();
     Search.ResolvedProbeSource = resolvedProbeSource;
-    Search.Search(Evaluators, reuseGraph, SelectWorkerPools, IteratorBuffers, ReusableNNBatches,
+    Search.Search(Evaluators, reuseGraph, IteratorBuffers, ReusableNNBatches,
                   SelectParams, SearchParams, GameLimitManager,
                   curPositionAndMoves, searchLimit, verbose, lastSearchStartTime,
                   gameMoveHistory, callback, null, isFirstMoveOfGame,
@@ -1168,8 +1165,6 @@ public class GameEngineCeresMCGSInProcess : GameEngine
     resolvedProbeSource = null;
     Evaluators?.Dispose();
     Evaluators = null;
-    SelectWorkerPools[0]?.Dispose();
-    SelectWorkerPools[1]?.Dispose();
     IteratorBuffers[0] = null;
     IteratorBuffers[1] = null;
     ReusableNNBatches[0]?.Shutdown();
