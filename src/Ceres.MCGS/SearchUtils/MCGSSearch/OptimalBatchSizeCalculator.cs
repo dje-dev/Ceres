@@ -123,8 +123,10 @@ public static class OptimalBatchSizeCalculator
   /// <param name="npsPerDevice">Speed of each device in positions per second (0 if unknown).</param>
   public static int MaxBatchSizeForNet(int maxBatchSize, int numDevicesInEvaluator, float npsPerDevice)
   {
-    // Measured on a GB300: 768 instead of 512 visits made the search 13% to 16% faster with a net 256x10
-    // (about 200,000 positions per second), but not with a net 512x15 (about 80,000).
+    // Measured on a GB300 with a net 256x10 (about 270,000 positions per second): 768 instead of 512 visits make the search
+    // about 30% faster in endgames with large graphs. There few visits need an evaluation, and a batch does not even fill one run
+    // of the GPU. In middlegames the limit does not matter, because one run is enough (see NNEvaluatorCNET.EfficientBatchSize).
+    // No gain with a net 512x15 (about 80,000 positions per second).
     const float NPS_PER_DEVICE_THRESHOLD_BIG = 100_000;
     const int BATCH_SIZE_BIG = 768;
     const int BATCH_SIZE_MAX_DEFAULT = 512;

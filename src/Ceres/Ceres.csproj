@@ -22,6 +22,12 @@
 	</PropertyGroup>
 
 	<ItemGroup>
+		<!-- Frequently called methods are optimized at once, and not only when no new ones have been called for 100 ms.
+		     The first search of a process reaches its full speed sooner. -->
+		<RuntimeHostConfigurationOption Include="System.Runtime.TieredCompilation.CallCountingDelayMs" Value="0" />
+	</ItemGroup>
+
+	<ItemGroup>
 		<PackageReference Include="GitInfo" Version="3.3.5">
 			<PrivateAssets>all</PrivateAssets>
 			<IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>

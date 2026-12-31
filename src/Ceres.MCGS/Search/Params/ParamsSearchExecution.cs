@@ -107,7 +107,7 @@ public record ParamsSearchExecution
 
   /// <summary>
   /// If batches should be sized so that the number of positions sent to the NN evaluator is one with
-  /// which the evaluator is efficient (see NNEvaluator.EfficientBatchSize): full runs of the CNET engine,
+  /// which the evaluator is efficient (see NNEvaluator.EfficientBatchSize): one full run of the CNET engine,
   /// or the fixed engine batch sizes of TensorRT and LC0EX. No effect with evaluators which do not prefer
   /// particular sizes.
   ///

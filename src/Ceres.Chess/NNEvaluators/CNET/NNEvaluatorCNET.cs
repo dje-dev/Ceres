@@ -76,8 +76,13 @@ namespace Ceres.Chess.NNEvaluators.CNET
 
     /// <summary>
     /// The engine computes a batch in runs of up to two positions per SM. A partly filled run takes
-    /// almost as long as a full one, therefore the nearest number of full runs is preferred (none for
-    /// much less than one run).
+    /// almost as long as a full one, therefore one full run is preferred (nothing for much less than one run).
+    ///
+    /// Several runs would not be more efficient, but more visits would be selected without knowing
+    /// the results of each other. The search can prepare the next batch during a single run
+    /// (measured on a GB300: 2% to 4% fewer positions per second than with two runs of a net 256x10).
+    ///
+    /// On a processor a run has only one position for each thread, there the nearest number of runs is preferred.
     /// </summary>
     public override int EfficientBatchSize(int numPositions, int maxPositions)
     {
@@ -87,7 +92,7 @@ namespace Ceres.Chess.NNEvaluators.CNET
         return 0;
       }
 
-      int numRuns = Math.Max(1, (int)MathF.Round((float)numPositions / runSize));
+      int numRuns = onProcessor ? Math.Max(1, (int)MathF.Round((float)numPositions / runSize)) : 1;
       return Math.Max(0, Math.Min(numRuns, maxPositions / runSize)) * runSize;
     }
 
