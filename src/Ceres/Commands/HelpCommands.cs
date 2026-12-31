@@ -22,12 +22,18 @@ namespace Ceres.Commands
 {
   internal static class HelpCommands
   {
-    internal const string VALID_COMMANDS = "HELP, UCI, ANALYZE, SUITE, TOURN, SYSBENCH, BACKENDBENCH, BENCHMARK, GRAPH, GAME-ANALYZE, GAME-ANALYZE-LC0, SETOPT or SETUP";
+    internal const string VALID_COMMANDS = "HELP, UCI, ANALYZE, SUITE, TOURN, MATCH, SYSBENCH, BACKENDBENCH, BENCHMARK, GRAPH, GAME-ANALYZE, GAME-ANALYZE-LC0, SETOPT or SETUP";
 
     internal static void ProcessHelpCommand(string cmd)
     {
       cmd = cmd.ToUpper();
       string[] parts = cmd.Split(" ");
+      if (parts.Length == 2 && (parts[1] == "-H" || parts[1].EndsWith("HELP")))
+      {
+        // The command may also come first, for example "MATCH HELP" instead of "HELP MATCH".
+        (parts[0], parts[1]) = (parts[1], parts[0]);
+      }
+
       if (parts.Length != 2)
       {
         Console.WriteLine();
@@ -43,6 +49,8 @@ namespace Ceres.Commands
         DumpHelpText(CERES_HELP_SUITE);
       else if (parts[1] == "TOURN")
         DumpHelpText(CERES_HELP_TOURN);
+      else if (parts[1] == "MATCH")
+        DumpHelpText(FeatureMatch.HELP);
       else if (parts[1] == "ANALYZE")
         DumpHelpText(CERES_HELP_ANALYZE);
       else if (parts[1] == "SETOPT")
@@ -167,6 +175,7 @@ namespace Ceres.Commands
       DumpHelpText(CERES_HELP_UCI);
       DumpHelpText(CERES_HELP_ANALYZE);
       DumpHelpText(CERES_HELP_TOURN);
+      DumpHelpText(FeatureMatch.HELP);
       DumpHelpText(CERES_HELP_SUITE);
       DumpHelpText(CERES_HELP_SYSBENCH);
       DumpHelpText(CERES_HELP_BACKENDBENCH);

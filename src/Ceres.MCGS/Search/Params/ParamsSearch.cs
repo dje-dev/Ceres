@@ -914,12 +914,7 @@ public record ParamsSearch
         FutilityPruningStopSearchEnabled = false;
         MoveFutilityPruningAggressiveness = 0;
       }
-      else if (pruningFactorValue == LC0_DEFAULT_SMART_PRUNING_FACTOR)
-      {
-        FutilityPruningStopSearchEnabled = new ParamsSearch().FutilityPruningStopSearchEnabled;
-        MoveFutilityPruningAggressiveness = new ParamsSearch().MoveFutilityPruningAggressiveness;
-      }
-      else
+      else if (pruningFactorValue != LC0_DEFAULT_SMART_PRUNING_FACTOR) // with the default factor the fields keep their default values
       {
         throw new Exception("SmartPruningFactor in Ceres.json must either have value 0, 1.33 or be absent.");
       }

@@ -97,7 +97,7 @@ namespace Ceres.Commands
       }
 
 
-      if (cmd.ToLower().EndsWith("-h") || cmd.ToLower().EndsWith("help"))
+      if (cmd.ToLower().EndsWith("-h") || cmd.ToLower().EndsWith("help") || cmd.ToLower().StartsWith("help "))
       {
         HelpCommands.ProcessHelpCommand(cmd);
       }
@@ -214,6 +214,10 @@ namespace Ceres.Commands
         FeatureTournParams tournParams = FeatureTournParams.ParseTournCommand(fen, keyValueArgs);
         FeatureTournParams.RunTournament(tournParams, fen);
         Console.WriteLine(tournParams.ToString());
+      }
+      else if (featureName == "MATCH")
+      {
+        FeatureMatch.Execute(keyValueArgs);
       }
       else if (featureName == "ANALYZE")
       {
@@ -346,7 +350,7 @@ namespace Ceres.Commands
       else
       {
         ShowErrorExit("Expected argument to begin with one of the features " +
-                       "UCI, ANALYZE, SUITE, TOURN, SYSBENCH, BACKENDBENCH, BACKENDCOMPARE, BENCHMARK, PERFT, GRAPH, GAME-ANALYZE, GAME-ANALYZE-LC0, PUBLISHNET or SETOPT");
+                       "UCI, ANALYZE, SUITE, TOURN, MATCH, SYSBENCH, BACKENDBENCH, BACKENDCOMPARE, BENCHMARK, PERFT, GRAPH, GAME-ANALYZE, GAME-ANALYZE-LC0, PUBLISHNET or SETOPT");
       }
     }
 
