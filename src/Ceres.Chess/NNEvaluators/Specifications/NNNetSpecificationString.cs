@@ -197,42 +197,14 @@ namespace Ceres.Chess.NNEvaluators.Specifications
     #region Downloading
 
     /// <summary>
-    /// Attempts to auto-download any constituent networks 
-    /// are Ceres nets that are not already found locally.
+    /// Attempts to auto-download any constituent networks which are published Ceres nets
+    /// that are not already found locally, in the form which the devices need.
     /// </summary>
-    /// <param name="uciMessagesOnly"></param>
-    /// <param name="devices">the devices which will evaluate the networks, if known</param>
-    public bool AutodownloadCeresNetIfNeeded(bool uciMessagesOnly, NNDevicesSpecificationString devices = null)
+    /// <param name="devices">the devices which will evaluate the networks (if null, the default device)</param>
+    public bool AutodownloadCeresNetIfNeeded(NNDevicesSpecificationString devices)
     {
-      // The engine CNET does not use ONNX files. Its own files cannot be downloaded yet; if one is missing, the evaluator says so.
-      if (devices != null && devices.Devices.All(d => d.Item1.IsCNET))
-      {
-        return true;
-      }
-
-      bool anyFailed = false;
-
-      foreach ((NNEvaluatorNetDef def, float wtValue, float wtValue2, float wtPolicy, float wtMLH, float wtUncertainty, float wtUncertaintyP) def in NetDefs)
-      {
-        if (def.def.Type == NNEvaluatorType.Ceres && !File.Exists(def.def.NetworkID))
-        {
-          string ceresNetDirectory = CeresUserSettingsManager.Settings.DirCeresNetworks ?? ".";
-          string ceresNetID = def.def.NetworkID;
-
-          CeresNetDownloader downloader = new();
-          (bool alreadyDownloaded, string downloadedNetworkPath) = downloader.DownloadCeresNetIfNeeded(ceresNetID, ceresNetDirectory, true);
-          if (!alreadyDownloaded && downloadedNetworkPath != null)
-          {
-            Console.WriteLine($"uci info auto download complete");
-          }
-
-          if (downloadedNetworkPath == null)
-          {
-            anyFailed = true;
-          } 
-        }
-      }
-      return !anyFailed;
+      devices ??= new NNDevicesSpecificationString(CeresUserSettingsManager.Settings.DefaultDeviceSpecString ?? "GPU:0");
+      return CeresNetAutoDownload.DownloadMissing(NetDefs.Select(n => n.def), devices.Devices.Select(d => d.Item1));
     }
 
     #endregion

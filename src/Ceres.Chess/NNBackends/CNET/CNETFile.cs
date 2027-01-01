@@ -58,10 +58,11 @@ namespace Ceres.Chess.NNBackends.CNET
     public readonly string FileName;
 
     /// <summary>
-    /// Name (without directory) and size of the ONNX file from which this file was made.
+    /// Name (without directory), size and SHA-256 checksum of the ONNX file from which this file was made.
     /// </summary>
     public readonly string ONNXFileName;
     public readonly long ONNXFileBytes;
+    public readonly string ONNXFileChecksum;
 
     /// <summary>
     /// The input of the net: name and number of bytes per position.
@@ -143,6 +144,7 @@ namespace Ceres.Chess.NNBackends.CNET
       JsonElement onnx = root.GetProperty("onnx");
       ONNXFileName = onnx.GetProperty("file").GetString();
       ONNXFileBytes = onnx.GetProperty("bytes").GetInt64();
+      ONNXFileChecksum = onnx.TryGetProperty("sha256", out JsonElement onnxChecksum) ? onnxChecksum.GetString() : null;
       Input = Tensor(root.GetProperty("input"));
       Outputs = root.GetProperty("outputs").EnumerateArray().Select(Tensor).ToArray();
       NumParameters = root.TryGetProperty("parameters", out JsonElement parameters) ? parameters.GetInt64() : 0;
@@ -207,6 +209,11 @@ namespace Ceres.Chess.NNBackends.CNET
       checkedFiles[key] = true;
     }
 
+
+    /// <summary>
+    /// If the file can be used on graphics cards.
+    /// </summary>
+    public bool HasKernels => architectures.Count > 0;
 
     /// <summary>
     /// Compute capabilities for which the file has kernels, for example "12.0, 9.0".

@@ -17,8 +17,11 @@ using System;
 using System.IO;
 using Spectre.Console;
 using System.Net.Http;
+using System.Threading;
 using System.Threading.Tasks;
 using System.IO.Compression;
+using System.Diagnostics;
+using System.Text.RegularExpressions;
 using Ceres.Base.Benchmarking;
 using Ceres.Base.Misc;
 
@@ -29,13 +32,29 @@ namespace Ceres.Base.Misc
 {
   /// <summary>
   /// Manages downloading of CeresNets from the CeresNets GitHub repository.
+  ///
+  /// The release of a net has a file {ID}.zip with the net in ONNX format. It may also have files for the engine CNET, which are
+  /// different for graphics cards and processors: {ID}-GPU.zip and {ID}-CPU.zip, with {ID}-GPU.cnet and {ID}-CPU.cnet.
+  /// These are requested with this end of the ID, for example "C1-640-34-I8-CPU".
   /// </summary>
   public class CeresNetDownloader
   {
     /// <summary>
-    /// Fixed URL for downloading CeresNets from the CeresNets GitHub repository.
+    /// URL for downloading CeresNets from the CeresNets GitHub repository, unless the environment variable names another
+    /// server with the same structure (a mirror, or one for tests).
     /// </summary>
     const string CERES_SOURCE_URL = @"https://github.com/dje-dev/CeresNets/releases/download/";
+    const string SOURCE_URL_VARIABLE = "CERES_NETS_URL";
+
+    /// <summary>
+    /// Ends of the IDs of files for the engine CNET.
+    /// </summary>
+    public const string GPU_SUFFIX = "-GPU", CPU_SUFFIX = "-CPU";
+
+    /// <summary>
+    /// Only one download at a time in this process, so that evaluators which are built in parallel do not all fetch the same net.
+    /// </summary>
+    static readonly object downloadLockObj = new();
 
     /// <summary>
     /// If user requests cancellation with Ctrl-C.
@@ -45,7 +64,7 @@ namespace Ceres.Base.Misc
     /// <summary>
     /// HttpClient used for downloading CeresNets.
     /// </summary>
-    HttpClient client = new HttpClient();
+    HttpClient client = new HttpClient(new SocketsHttpHandler() { ConnectTimeout = TimeSpan.FromSeconds(15) });
 
 
     /// <summary>
@@ -69,12 +88,18 @@ namespace Ceres.Base.Misc
 
 
     /// <summary>
+    /// If this could be the ID of a published net (such as C1-640-34-I8), so that it is worth asking for it.
+    /// </summary>
+    public static bool IsPossibleID(string ceresNetID) => Regex.IsMatch(ceresNetID, @"^C[0-9]+-[A-Za-z0-9._-]+$", RegexOptions.IgnoreCase);
+
+
+    /// <summary>
     /// Downloads a CeresNet from the CeresNets GitHub repository 
     /// if it is not already present in the specified directory.
     /// </summary>
-    /// <param name="ceresNetID"></param>
+    /// <param name="ceresNetID">ID of the net, for the engine CNET with the end -GPU or -CPU</param>
     /// <param name="ceresNetDirectory"></param>
-    /// <returns></returns>
+    /// <returns>if the file was there already, and its name (null if it could not be downloaded)</returns>
     /// <exception cref="Exception"></exception>
     public (bool alreadyDownloaded, string fullNetworkPath) DownloadCeresNetIfNeeded(string ceresNetID, string ceresNetDirectory, bool uciMessagesOnly)
     {
@@ -83,54 +108,79 @@ namespace Ceres.Base.Misc
         throw new Exception($"CeresNetDir does not exist ({ceresNetDirectory})");
       }
 
+      string extension = HasEnd(ceresNetID, GPU_SUFFIX) || HasEnd(ceresNetID, CPU_SUFFIX) ? ".cnet" : ".onnx";
       string targetFileName = Path.Combine(ceresNetDirectory, ceresNetID);
-      if (!targetFileName.ToUpper().EndsWith(".ONNX"))
+      if (!HasEnd(targetFileName, extension))
       {
-        targetFileName += ".onnx";
+        targetFileName += extension;
       }
 
-      if (File.Exists(targetFileName))
+      lock (downloadLockObj)
       {
-        return (true, targetFileName);
-      }
+        if (File.Exists(targetFileName))
+        {
+          return (true, targetFileName);
+        }
 
-      if (uciMessagesOnly)
-      {
-        Console.WriteLine($"uci info begin auto-download of {ceresNetID} from CeresNets repository into {ceresNetDirectory}");
-      }
+        if (uciMessagesOnly)
+        {
+          Console.WriteLine($"uci info begin auto-download of {ceresNetID} from CeresNets repository into {ceresNetDirectory}");
+        }
 
-      return (false, DoDownloadNet(ceresNetID, ceresNetDirectory, ref targetFileName, uciMessagesOnly));
+        return (false, DoDownloadNet(ceresNetID, extension, ceresNetDirectory, targetFileName, uciMessagesOnly));
+      }
     }
 
 
+    static bool HasEnd(string id, string end) => id.EndsWith(end, StringComparison.OrdinalIgnoreCase);
+
+
     /// <summary>
-    ///  Performs the download and unpacking of the CeresNet.
+    /// Performs the download and unpacking of the CeresNet. Returns the name of the file, or null if this failed.
+    /// The file gets its name only when it is complete and checked.
     /// </summary>
-    /// <param name="ceresNetID"></param>
-    /// <param name="ceresNetDirectory"></param>
-    /// <param name="targetFileName"></param>
-    /// <returns></returns>
-    private string DoDownloadNet(string ceresNetID, string ceresNetDirectory, ref string targetFileName, bool uciMessagesOnly)
+    private string DoDownloadNet(string ceresNetID, string extension, string ceresNetDirectory, string targetFileName, bool uciMessagesOnly)
     {
       // Ceres nets always uppercase (GitHub download is Linux-based and case-sensitive).
-      ceresNetID = ceresNetID.ToUpper();
+      ceresNetID = (HasEnd(ceresNetID, extension) ? ceresNetID[..^extension.Length] : ceresNetID).ToUpper();
+      string release = extension == ".cnet" ? ceresNetID[..^GPU_SUFFIX.Length] : ceresNetID;
+      string sourceURL = System.Environment.GetEnvironmentVariable(SOURCE_URL_VARIABLE);
+      sourceURL = string.IsNullOrEmpty(sourceURL) ? CERES_SOURCE_URL : sourceURL.TrimEnd('/') + "/";
 
       IAnsiConsole console = uciMessagesOnly ? null : AnsiConsole.Console;
 
       // Allow user to cancel download with Ctrl-C.
-      Console.CancelKeyPress += (sender, e) =>
-      {
-        shouldCancel = true;
-      };
+      ConsoleCancelEventHandler cancel = (sender, e) => shouldCancel = true;
+      Console.CancelKeyPress += cancel;
 
       string tempDirectory = Directory.CreateTempSubdirectory().FullName;
+      string partFileName = $"{targetFileName}.{System.Environment.ProcessId}.part"; // beside the target, so that it only has to be renamed
 
       try
       {
-        DownloadAndUnpackFile(ceresNetID, ceresNetDirectory, $"{CERES_SOURCE_URL}{ceresNetID}/{ceresNetID}.zip", tempDirectory, console);
+        string zipFileName = DownloadFile(ceresNetID, ceresNetDirectory, $"{sourceURL}{release}/{ceresNetID}.zip", tempDirectory, console);
+        if (shouldCancel)
+        {
+          ConsoleUtils.WriteLineColored(ConsoleColor.Red, "Download cancelled.");
+          return null;
+        }
 
-        string downloadedFileName = Path.Combine(tempDirectory, ceresNetID + ".onnx");
-        File.Move(downloadedFileName, targetFileName);
+        using (ZipArchive zip = ZipFile.OpenRead(zipFileName))
+        {
+          ZipArchiveEntry entry = zip.GetEntry(ceresNetID + extension) ?? throw new IOException($"{ceresNetID}.zip does not contain {ceresNetID}{extension}");
+          entry.ExtractToFile(partFileName, overwrite: true);
+          if (new FileInfo(partFileName).Length != entry.Length || CRC32(partFileName) != entry.Crc32)
+          {
+            throw new IOException($"{ceresNetID}{extension} was damaged during the download");
+          }
+        }
+
+        // (Another process may have downloaded the same file in the meantime.)
+        if (!File.Exists(targetFileName))
+        {
+          File.Move(partFileName, targetFileName);
+        }
+        return targetFileName;
       }
       catch (Exception ex)
       {
@@ -140,37 +190,59 @@ namespace Ceres.Base.Misc
         }
         else
         {
-          Console.WriteLine($"uci info error downloading {ceresNetID} into {ceresNetDirectory}");
+          Console.WriteLine($"uci info error downloading {ceresNetID} into {ceresNetDirectory}: {ex.GetBaseException().Message}");
         }
-        targetFileName = null; // mark as failure
+        return null;
       }
       finally
       {
-        if (tempDirectory != null)
+        // Clean up temp directory.
+        File.Delete(partFileName);
+        foreach (string filePath in Directory.GetFiles(tempDirectory))
         {
-          // Clean up temp directory.
-          foreach (string filePath in Directory.GetFiles(tempDirectory))
-          {
-            File.Delete(filePath);
-          }
-          Directory.Delete(tempDirectory);
+          File.Delete(filePath);
         }
+        Directory.Delete(tempDirectory);
 
-        Console.CancelKeyPress -= (sender, e) => { };
+        Console.CancelKeyPress -= cancel;
       }
-
-      if (shouldCancel)
-      {
-        ConsoleUtils.WriteLineColored(ConsoleColor.Red, "Download cancelled.");
-        return null;
-      }
-
-      return targetFileName;
     }
 
 
     /// <summary>
-    /// Downloads a file from the specified URL and unpacks it to the specified directory.
+    /// Checksum as in zip files (which .NET does not compare when it unpacks a file).
+    /// </summary>
+    static uint CRC32(string fileName)
+    {
+      const uint POLYNOMIAL = 0xEDB88320;
+
+      uint[] table = new uint[256];
+      for (uint i = 0; i < table.Length; i++)
+      {
+        table[i] = i;
+        for (int bit = 0; bit < 8; bit++)
+        {
+          table[i] = (table[i] >> 1) ^ ((table[i] & 1) * POLYNOMIAL);
+        }
+      }
+
+      uint crc = uint.MaxValue;
+      byte[] buffer = new byte[1 << 20];
+      using FileStream stream = File.OpenRead(fileName);
+      int count;
+      while ((count = stream.Read(buffer)) > 0)
+      {
+        foreach (byte b in buffer.AsSpan(0, count))
+        {
+          crc = (crc >> 8) ^ table[(byte)crc ^ b];
+        }
+      }
+      return ~crc;
+    }
+
+
+    /// <summary>
+    /// Downloads a zip file from the specified URL to the specified directory, and returns its name.
     /// </summary>
     /// <param name="downloadID"></param>
     /// <param name="targetDirectory"></param>
@@ -178,7 +250,7 @@ namespace Ceres.Base.Misc
     /// <param name="directoryPath"></param>
     /// <param name="console"></param>
     /// <returns></returns>
-    string DownloadAndUnpackFile(string downloadID, string targetDirectory, string fileUrl, string directoryPath, IAnsiConsole console)
+    string DownloadFile(string downloadID, string targetDirectory, string fileUrl, string directoryPath, IAnsiConsole console)
     {
       string localFilePath = Path.Combine(directoryPath, Path.GetFileName(fileUrl));
       using HttpResponseMessage response = client.GetAsync(fileUrl, HttpCompletionOption.ResponseHeadersRead).Result;
@@ -197,13 +269,37 @@ namespace Ceres.Base.Misc
         using (Stream stream = response.Content.ReadAsStream())
         using (FileStream fileStream = new FileStream(localFilePath, FileMode.Create))
         {
+          const double SECONDS_BETWEEN_MESSAGES = 10;
+          const int MAX_SECONDS_WITHOUT_DATA = 30;
+
           byte[] buffer = new byte[1024 * 64];
+          using CancellationTokenSource noData = new();
+
+          // A connection can stop without being closed, and would then be waited for without end.
+          int ReadNext()
+          {
+            noData.CancelAfter(TimeSpan.FromSeconds(MAX_SECONDS_WITHOUT_DATA)); // (starts again with every block)
+            try
+            {
+              return stream.ReadAsync(buffer, noData.Token).AsTask().GetAwaiter().GetResult();
+            }
+            catch (OperationCanceledException)
+            {
+              throw new IOException($"No data for {MAX_SECONDS_WITHOUT_DATA} seconds");
+            }
+          }
+
           int bytesRead;
-          while (!shouldCancel &&
-                 (bytesRead = stream.Read(buffer, 0, buffer.Length)) > 0)
+          long lastMessage = Stopwatch.GetTimestamp();
+          while (!shouldCancel && (bytesRead = ReadNext()) > 0)
           {
             fileStream.Write(buffer, 0, bytesRead);
             task?.Increment(bytesRead);
+            if (task == null && Stopwatch.GetElapsedTime(lastMessage).TotalSeconds > SECONDS_BETWEEN_MESSAGES)
+            {
+              Console.WriteLine($"uci info downloaded {fileStream.Position / 1E6:F0} of {totalBytes / 1E6:F0} MB of {downloadID}");
+              lastMessage = Stopwatch.GetTimestamp();
+            }
           }
         }
       }
@@ -227,10 +323,9 @@ namespace Ceres.Base.Misc
       if (!shouldCancel)
       {
         VerifyDownloadedZip(localFilePath, totalBytes, fileUrl);
-        ZipFile.ExtractToDirectory(localFilePath, directoryPath);
       }
 
-      return directoryPath;
+      return localFilePath;
     }
 
 

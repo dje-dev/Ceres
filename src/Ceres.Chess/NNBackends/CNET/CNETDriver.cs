@@ -14,6 +14,8 @@
 #region Using directives
 
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -45,6 +47,15 @@ namespace Ceres.Chess.NNBackends.CNET
     static readonly delegate* unmanaged<IntPtr, int> cuCtxPushCurrent = (delegate* unmanaged<IntPtr, int>)Function("cuCtxPushCurrent_v2");
     static readonly delegate* unmanaged<IntPtr*, int> cuCtxPopCurrent = (delegate* unmanaged<IntPtr*, int>)Function("cuCtxPopCurrent_v2");
 
+    // For a reserved part of the L2 cache
+    static readonly bool haveReservedCache = new[] { "cuCtxCreate_v2", "cuCtxDestroy_v2", "cuCtxSetLimit", "cuStreamSetAttribute", "cuGraphKernelNodeSetAttribute" }.All(f => NativeLibrary.TryGetExport(library, f, out _));
+    static readonly delegate* unmanaged<IntPtr*, uint, int, int> cuCtxCreate = haveReservedCache ? (delegate* unmanaged<IntPtr*, uint, int, int>)Function("cuCtxCreate_v2") : null;
+    static readonly delegate* unmanaged<IntPtr, int> cuCtxDestroy = haveReservedCache ? (delegate* unmanaged<IntPtr, int>)Function("cuCtxDestroy_v2") : null;
+    static readonly delegate* unmanaged<int, nuint, int> cuCtxSetLimit = haveReservedCache ? (delegate* unmanaged<int, nuint, int>)Function("cuCtxSetLimit") : null;
+    static readonly delegate* unmanaged<IntPtr, int, Window*, int> cuStreamSetAttribute = haveReservedCache ? (delegate* unmanaged<IntPtr, int, Window*, int>)Function("cuStreamSetAttribute") : null;
+    static readonly delegate* unmanaged<IntPtr, int, Window*, int> cuGraphKernelNodeSetAttribute = haveReservedCache ? (delegate* unmanaged<IntPtr, int, Window*, int>)Function("cuGraphKernelNodeSetAttribute") : null;
+    const int LIMIT_PERSISTING_L2_BYTES = 6, LAUNCH_ATTRIBUTE_WINDOW = 1;
+
     /// <summary>
     /// Returns the device with the specified index.
     /// </summary>
@@ -64,7 +75,7 @@ namespace Ceres.Chess.NNBackends.CNET
     }
 
     // Numbers of CUdevice_attribute
-    public const int NUM_SMS = 16, L2_BYTES = 38, CAPABILITY_MAJOR = 75, CAPABILITY_MINOR = 76;
+    public const int NUM_SMS = 16, MEMORY_BUS_BITS = 37, L2_BYTES = 38, CAPABILITY_MAJOR = 75, CAPABILITY_MINOR = 76, MAX_PERSISTING_L2_BYTES = 108, MAX_WINDOW_BYTES = 109;
 
     public static int DeviceAttribute(int device, int attribute)
     {
@@ -86,7 +97,64 @@ namespace Ceres.Chess.NNBackends.CNET
       }
     }
 
-    public static void ReleasePrimaryContext(int device) => cuDevicePrimaryCtxRelease(device);
+
+    /// <summary>
+    /// The contexts with a reserved part of the L2 cache, by device.
+    /// </summary>
+    static readonly Dictionary<int, (IntPtr Context, int NumUsers)> contextsWithReservedCache = new();
+
+    /// <summary>
+    /// Returns a context in which a part of the L2 cache is reserved for data in the window of a kernel (see Window), or 0 if the driver
+    /// refuses that. All engines of this kind share it, but nobody else: other kernels in it can use only the rest of the cache,
+    /// which made them 3.6 times slower on a DGX Spark. The kernels of other contexts are not affected.
+    /// </summary>
+    public static IntPtr RetainContextWithReservedCache(int device, long reservedBytes)
+    {
+      lock (CUDADevice.InitializingCUDAContextLockObj)
+      {
+        if (!contextsWithReservedCache.TryGetValue(device, out (IntPtr Context, int NumUsers) shared))
+        {
+          IntPtr context, popped;
+          if (!haveReservedCache || cuCtxCreate(&context, 0, device) != 0)
+          {
+            return 0;
+          }
+          bool good = cuCtxSetLimit(LIMIT_PERSISTING_L2_BYTES, (nuint)reservedBytes) == 0; // (the new context is current)
+          cuCtxPopCurrent(&popped);
+          if (!good)
+          {
+            cuCtxDestroy(context);
+            return 0;
+          }
+          shared.Context = context;
+        }
+        contextsWithReservedCache[device] = (shared.Context, shared.NumUsers + 1);
+        return shared.Context;
+      }
+    }
+
+    /// <summary>
+    /// The driver removes the context, and with it everything that is left in it, when nobody uses it any more.
+    /// </summary>
+    public static void ReleaseContext(int device, IntPtr context)
+    {
+      lock (CUDADevice.InitializingCUDAContextLockObj)
+      {
+        if (!contextsWithReservedCache.TryGetValue(device, out (IntPtr Context, int NumUsers) shared) || shared.Context != context)
+        {
+          cuDevicePrimaryCtxRelease(device);
+        }
+        else if (shared.NumUsers > 1)
+        {
+          contextsWithReservedCache[device] = (context, shared.NumUsers - 1);
+        }
+        else
+        {
+          contextsWithReservedCache.Remove(device);
+          cuCtxDestroy(context);
+        }
+      }
+    }
 
 
     /// <summary>
@@ -290,6 +358,41 @@ namespace Ceres.Chess.NNBackends.CNET
     public static void SynchronizeEvent(IntPtr e) => Check(cuEventSynchronize(e), "cuEventSynchronize");
     public static void StreamWaitForEvent(IntPtr stream, IntPtr e) => Check(cuStreamWaitEvent(stream, e, 0), "cuStreamWaitEvent");
 
+    /// <summary>
+    /// CUlaunchAttributeValue of the driver with a CUaccessPolicyWindow: which data a kernel keeps in the reserved part of the L2 cache.
+    /// </summary>
+    [StructLayout(LayoutKind.Explicit, Size = 64)]
+    struct Window
+    {
+      [FieldOffset(0)] public ulong Address;
+      [FieldOffset(8)] public nuint Bytes;
+      [FieldOffset(16)] public float Share; // of the lines in the window
+      [FieldOffset(20)] public int Inside;
+      [FieldOffset(24)] public int Outside;
+
+      public Window(ulong address, long bytes)
+      {
+        const int NORMAL = 0, PERSISTING = 2;
+
+        (Address, Bytes, Share, Inside, Outside) = (address, (nuint)bytes, 1, PERSISTING, NORMAL);
+      }
+    }
+
+    /// <summary>
+    /// Sets the data which kernels launched in the stream from now on keep in the reserved part of the L2 cache. Returns false if the
+    /// driver refuses that. Then the reserved part is given back, because it would only take cache away from the kernels.
+    /// </summary>
+    public static bool SetWindow(IntPtr stream, ulong address, long bytes)
+    {
+      Window window = new(address, bytes);
+      if (cuStreamSetAttribute(stream, LAUNCH_ATTRIBUTE_WINDOW, &window) == 0)
+      {
+        return true;
+      }
+      cuCtxSetLimit(LIMIT_PERSISTING_L2_BYTES, 0);
+      return false;
+    }
+
     public static void LaunchKernel(in CNETLaunch l, IntPtr stream)
       => Check(cuLaunchKernel(l.Function, l.GridX, l.GridY, 1, l.Threads, 1, 1, l.Shared, stream, (void**)l.Arguments, null), $"cuLaunchKernel ({l.Kernel})");
 
@@ -323,8 +426,9 @@ namespace Ceres.Chess.NNBackends.CNET
 
     /// <summary>
     /// Makes a CUDA graph of kernels which run one after the other. Returns 0 if the driver cannot do it.
+    /// windowBytes: how much data from windowAddress on the kernels keep in the reserved part of the L2 cache, or 0.
     /// </summary>
-    public static IntPtr CreateGraph(ReadOnlySpan<CNETLaunch> launches)
+    public static IntPtr CreateGraph(ReadOnlySpan<CNETLaunch> launches, ulong windowAddress, long windowBytes)
     {
       using NoCaptureScope scope = new(); // (it allocates memory)
       IntPtr graph, executable = 0;
@@ -333,6 +437,7 @@ namespace Ceres.Chess.NNBackends.CNET
         return 0;
       }
 
+      Window window = new(windowAddress, windowBytes);
       IntPtr previous = 0;
       bool good = true;
       foreach (ref readonly CNETLaunch l in launches)
@@ -350,7 +455,8 @@ namespace Ceres.Chess.NNBackends.CNET
           Arguments = l.Arguments
         };
         IntPtr node;
-        good = cuGraphAddKernelNode(&node, graph, previous == 0 ? null : &previous, previous == 0 ? 0u : 1u, &parameters) == 0;
+        good = cuGraphAddKernelNode(&node, graph, previous == 0 ? null : &previous, previous == 0 ? 0u : 1u, &parameters) == 0
+            && (windowBytes == 0 || cuGraphKernelNodeSetAttribute(node, LAUNCH_ATTRIBUTE_WINDOW, &window) == 0);
         if (!good)
         {
           break;

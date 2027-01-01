@@ -205,6 +205,9 @@ namespace Ceres.Chess.NNEvaluators
 
     public static NNEvaluator BuildEvaluatorCore(NNEvaluatorDef def, NNEvaluator referenceEvaluator, Dictionary<string, string> options)
     {
+      // (If this fails, building the evaluator says which file is missing.)
+      CeresNetAutoDownload.DownloadMissing(def.Nets.Select(n => n.Net), def.Devices.Select(d => d.Device));
+
       // A caller which supplies a reference evaluator is asking for a SECOND, independent
       // evaluator which reuses the reference's already loaded network weights
       // (for example the overlapped evaluator of NNEvaluatorSet). 

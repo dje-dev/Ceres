@@ -358,10 +358,9 @@ public partial class UCIManager
           string netIDToUse = value.Replace("\"", null).Replace("'", null);
           NetworkSpec = new NNNetSpecificationString(netIDToUse);
 
-          if (NetworkSpec.AutodownloadCeresNetIfNeeded(false, DeviceSpec))
-          {
-            CreateEvaluator();
-          }
+          // Also if the download failed: then the next search says which file is missing, instead of going on with the previous net.
+          NetworkSpec.AutodownloadCeresNetIfNeeded(DeviceSpec);
+          CreateEvaluator();
         }
       }
     }

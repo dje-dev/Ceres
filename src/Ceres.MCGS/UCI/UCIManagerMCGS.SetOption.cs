@@ -514,10 +514,9 @@ public partial class UCIManagerMCGS
           NetworkSpec = new NNNetSpecificationString(netIDToUse);
           InitNetworkAndDeviceSpecsIfNeeded();
 
-          if (NetworkSpec.AutodownloadCeresNetIfNeeded(false, DeviceSpec))
-          {
-            CreateEvaluator();
-          }
+          // Also if the download failed: then the next search says which file is missing, instead of going on with the previous net.
+          NetworkSpec.AutodownloadCeresNetIfNeeded(DeviceSpec);
+          CreateEvaluator();
         }
       }
     }

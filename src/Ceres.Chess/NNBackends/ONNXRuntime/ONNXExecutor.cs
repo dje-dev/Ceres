@@ -349,8 +349,10 @@ public class ONNXExecutor : IDisposable
 
     ExtractMultinetMetadataIfApplicable(onnxFileName, onnxModelBytes);
 
-    cudaDevice = CUDADevice.GetContext(gpuID);
-    cudaDevice.SetCurrent();
+    bool onCPU = gpuID < 0;
+    enableCUDAGraphs &= !onCPU;
+    cudaDevice = onCPU ? null : CUDADevice.GetContext(gpuID); // (there may be no CUDA device at all)
+    cudaDevice?.SetCurrent();
     if (enableCUDAGraphs)
     {
       cuStream = new CudaStream();
@@ -725,7 +727,7 @@ public class ONNXExecutor : IDisposable
     // Seemingly CUDA capture operations must be strictly globally serialized.
     try
     {
-      cudaDevice.GraphCaptureRWLock.EnterWriteLock();
+      cudaDevice?.GraphCaptureRWLock.EnterWriteLock();
 
       foreach (int batchSizeToRun in batchSizesToRunWithGraphs)
       {
@@ -744,7 +746,7 @@ public class ONNXExecutor : IDisposable
     }
     finally
     {
-      cudaDevice.GraphCaptureRWLock.ExitWriteLock();
+      cudaDevice?.GraphCaptureRWLock.ExitWriteLock();
     }
 
     haveWarmedUp = true;
@@ -983,7 +985,7 @@ public class ONNXExecutor : IDisposable
     {
       resultArrays.Clear();
 
-      cudaDevice.SetCurrent();
+      cudaDevice?.SetCurrent();
 
       SessionForBatchSize context = GetOrCreateSessionForBatchSize(batchSize, true, true);
 
@@ -1109,7 +1111,7 @@ public class ONNXExecutor : IDisposable
       inputOrtValuesList.Clear();
       outputOrtValuesList.Clear();
 
-      cudaDevice.SetCurrent();
+      cudaDevice?.SetCurrent();
 
       SessionForBatchSize context = GetOrCreateSessionForBatchSize(batchSize);
 
@@ -1328,7 +1330,8 @@ public class ONNXExecutor : IDisposable
     //     and the second time a cached version should just be used rather than recreated
     //   - reduce likelihood of conflict with other initialization (e.g. other threads using ManagedCUDA).
     TimingStats stats = new();
-    object deviceLockObj = deviceLockTRTInitialization[GPUID] = deviceLockTRTInitialization[GPUID] ?? new object();
+    int lockIndex = Math.Max(0, GPUID); // (-1 for CPU)
+    object deviceLockObj = deviceLockTRTInitialization[lockIndex] = deviceLockTRTInitialization[lockIndex] ?? new object();
     using (new TimingBlock(stats, TimingBlock.LoggingType.None))
     {
       lock (deviceLockObj)
@@ -1432,7 +1435,7 @@ public class ONNXExecutor : IDisposable
 
     // Create the session
     InferenceSession newSession = null;
-    cudaDevice.SetCurrent();
+    cudaDevice?.SetCurrent();
 
     bool haveOKEngine = false;
     int numTries = 0;

@@ -16,7 +16,9 @@ Because Ceres supports the UCI command line protocol, you can configure and run 
      setoption name weightsfile value C1-256-10
      ```
 
-3. Ceres will check if the ONNX file (e.g., `C1-256-10.onnx`) is in the current working directory. If not, it will attempt to download it from the [CeresNets GitHub site](https://github.com/dje-dev/CeresNets) into the current directory.
+3. Ceres will check if the ONNX file (e.g., `C1-256-10.onnx`) is in the current working directory. If not, it will attempt to download it from the [CeresNets GitHub site](https://github.com/dje-dev/CeresNets) into the directory of the networks (`DirCeresNetworks` in Ceres.json).
+
+   The engine CNET (device `GPU:0#CNET`, or `CPU:0#CNET` on computers without a graphics card) uses other files. With the same network name, Ceres then looks for `C1-256-10-GPU.cnet` or `C1-256-10-CPU.cnet`, and downloads this file if it has been published for the network.
 
 4. Once complete, Ceres is ready to perform searches. For example:
    ```

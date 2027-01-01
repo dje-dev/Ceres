@@ -266,8 +266,9 @@ namespace Ceres.Chess.NNEvaluators.CNET
       int[] sizes = Enumerable.Range(1, engine.MaxRunSize).Select(engine.RunSize).Distinct().ToArray();
       string batches = sizes.Length <= MAX_SIZES_LISTED ? string.Join(", ", sizes) : $"{string.Join(", ", sizes.Take(MAX_SIZES_LISTED - 2))} ... {sizes[^1]}";
       string size = file.NumParameters > 0 ? $"{file.NumParameters / 1E6:F1}M parameters" : $"{engine.WeightBytes / 1E6:F0} MB of weights";
+      string cache = engine.ReservedCacheBytes > 0 ? $", {engine.ReservedCacheBytes >> 20} MB of the L2 cache reserved" : "";
       return $"batches=[{batches}], larger ones in several runs, "
-           + $"{(useGraphs ? "CUDA graphs (each built on first use)" : "no CUDA graphs")}, {size}";
+           + $"{(useGraphs ? "CUDA graphs (each built on first use)" : "no CUDA graphs")}{cache}, {size}";
     }
 
 

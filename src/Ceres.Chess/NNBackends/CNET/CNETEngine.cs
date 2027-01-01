@@ -75,6 +75,11 @@ namespace Ceres.Chess.NNBackends.CNET
     const string CONSTANTS = "W", INPUT = "input";
 
     /// <summary>
+    /// Environment variable which prevents that a part of the L2 cache is reserved if it is "0".
+    /// </summary>
+    const string RESERVED_CACHE_VARIABLE = "CERES_CNET_RESERVED_CACHE";
+
+    /// <summary>
     /// Buffers of one run.
     /// </summary>
     sealed class Slot
@@ -116,6 +121,15 @@ namespace Ceres.Chess.NNBackends.CNET
     public int SmallRunSize => numSMs / 4;
 
     /// <summary>
+    /// Part of the device's L2 cache which is reserved for the intermediate results of the runs, or 0.
+    ///
+    /// Normally the cache keeps only a part of what the kernels write. On a DGX Spark, everything beyond about 8 of its 24 MB went to
+    /// the slow memory again and again, although it was overwritten soon after. In a reserved part these data stay in the cache: this
+    /// made the runs 14 to 21% faster there, and 2 to 4% on a RTX PRO 2000, which has twice as much cache per SM.
+    /// </summary>
+    public long ReservedCacheBytes { get; private set; }
+
+    /// <summary>
     /// Size of the weights on the device.
     /// </summary>
     public long WeightBytes => plan.Constants.Sum(c => c.Bytes);
@@ -137,6 +151,8 @@ namespace Ceres.Chess.NNBackends.CNET
 
     // For the present choice of the run size
     readonly Dictionary<string, ulong> buffers = new();
+    ulong windowAddress; // data which are kept in the reserved part of the L2 cache
+    long windowBytes;
     readonly List<ulong> runAllocations = new();
     readonly List<IntPtr> argumentBlocks = new();
 
@@ -167,7 +183,16 @@ namespace Ceres.Chess.NNBackends.CNET
       Outputs = file.Outputs;
       plan = file.Plan(architecture);
 
-      context = RetainPrimaryContext(device);
+      ReservedCacheBytes = BytesToReserve(device, capability);
+      if (ReservedCacheBytes > 0 && (context = RetainContextWithReservedCache(device, ReservedCacheBytes)) == 0)
+      {
+        ReservedCacheBytes = 0;
+        Console.Error.WriteLine($"[CNET]: the driver does not reserve a part of the L2 cache of {DeviceName}, the net will be somewhat slower.");
+      }
+      if (context == 0)
+      {
+        context = RetainPrimaryContext(device);
+      }
       Interlocked.Increment(ref numEngines);
       try
       {
@@ -199,6 +224,23 @@ namespace Ceres.Chess.NNBackends.CNET
         Dispose();
         throw;
       }
+    }
+
+
+    /// <summary>
+    /// How much of the L2 cache is reserved: two thirds (with half of it to three quarters the speed is nearly the same), but only on
+    /// the kinds of devices on which every net was faster with it, DGX Spark and RTX PRO 2000. Their memory is slow. Elsewhere the
+    /// other data miss the room in the cache: a GB300 was 15 to 25% slower, and a RTX PRO 6000 2% faster with a net 256 wide,
+    /// but 3% slower with one 512 wide.
+    /// </summary>
+    static long BytesToReserve(int device, int capability)
+    {
+      const int CAPABILITY_SPARK = 121, CAPABILITY_BLACKWELL = 120, MAX_BUS_BITS = 128;
+
+      bool isFaster = capability == CAPABILITY_SPARK || (capability == CAPABILITY_BLACKWELL && DeviceAttribute(device, MEMORY_BUS_BITS) <= MAX_BUS_BITS);
+      return !isFaster || Environment.GetEnvironmentVariable(RESERVED_CACHE_VARIABLE) == "0"
+        ? 0
+        : Math.Min(DeviceAttribute(device, MAX_PERSISTING_L2_BYTES), DeviceAttribute(device, L2_BYTES) * 2L / 3);
     }
 
 
@@ -336,7 +378,7 @@ namespace Ceres.Chess.NNBackends.CNET
         // 4 to 10% faster than single launches, and this thread is free again at once.
         if (!slot.Graphs.TryGetValue(runSize, out IntPtr graph))
         {
-          slot.Graphs[runSize] = graph = CreateGraph(launches);
+          slot.Graphs[runSize] = graph = CreateGraph(launches, windowAddress, windowBytes);
         }
         if (graph != 0)
         {
@@ -414,9 +456,16 @@ namespace Ceres.Chess.NNBackends.CNET
       expressions["c"] = c;
 
       buffers[CONSTANTS] = constants;
-      foreach ((string name, string bytes) in plan.Buffers)
+      if (ReservedCacheBytes > 0)
       {
-        buffers[name] = AllocateForRuns(expressions.Evaluate(bytes));
+        AllocateInWindow();
+      }
+      else
+      {
+        foreach ((string name, string bytes) in plan.Buffers)
+        {
+          buffers[name] = AllocateForRuns(expressions.Evaluate(bytes));
+        }
       }
       foreach (Slot slot in slots)
       {
@@ -430,10 +479,44 @@ namespace Ceres.Chess.NNBackends.CNET
     }
 
 
+    /// <summary>
+    /// Allocates the buffers in one piece of memory, so that one window covers them, and their data are kept in the reserved part of
+    /// the L2 cache. On a large device the window may be too small for all. Therefore those which hardly any kernel uses come last,
+    /// and before them the largest one, of which most runs use only the beginning.
+    /// </summary>
+    void AllocateInWindow()
+    {
+      const int ALIGNMENT = 4096;
+
+      bool IsRarelyUsed(string buffer) => plan.Launches.Count(l => l.Arguments.Any(a => a.Buffer == buffer)) < plan.Launches.Length / 10;
+      (string Name, long Bytes)[] sizes = plan.Buffers.Select(b => (b.Name, Bytes: (expressions.Evaluate(b.Bytes) + EXTRA_BYTES + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT))
+                                                      .OrderBy(b => IsRarelyUsed(b.Name)).ThenBy(b => b.Bytes).ToArray();
+      long totalBytes = sizes.Sum(b => b.Bytes);
+      windowAddress = AllocateForRuns(totalBytes);
+      windowBytes = Math.Min(totalBytes, DeviceAttribute(device, MAX_WINDOW_BYTES));
+
+      ulong address = windowAddress;
+      foreach ((string name, long bytes) in sizes)
+      {
+        buffers[name] = address;
+        address += (ulong)bytes;
+      }
+
+      // For single launches; the graphs have their own.
+      if (!SetWindow(computeStream, windowAddress, windowBytes))
+      {
+        windowBytes = ReservedCacheBytes = 0;
+      }
+    }
+
+
+    /// <summary>
+    /// Kernels may read a little beyond the end of an array.
+    /// </summary>
+    const int EXTRA_BYTES = 256;
+
     ulong AllocateForRuns(long bytes)
     {
-      const int EXTRA_BYTES = 256; // kernels may read a little beyond the end of the last array
-
       ulong address = Allocate(bytes + EXTRA_BYTES);
       runAllocations.Add(address);
       return address;
@@ -494,7 +577,7 @@ namespace Ceres.Chess.NNBackends.CNET
       }
       finally
       {
-        ReleasePrimaryContext(device); // the driver removes the context, and with it everything that is left, when nobody uses it any more
+        ReleaseContext(device, context);
       }
     }
 

@@ -7,12 +7,19 @@
   //   tag/release = NETID.ToUpper()      e.g. C1-640-34-LEPNED-I8
   //   asset       = <tag>.zip            e.g. C1-640-34-LEPNED-I8.zip
   //   inner entry = <tag>.onnx           e.g. C1-640-34-LEPNED-I8.onnx
+  // The files for the engine CNET, if given, become <tag>-GPU.zip and <tag>-CPU.zip
+  // with <tag>-GPU.cnet and <tag>-CPU.cnet. Ceres downloads the one for the device.
   "owner": "dje-dev",
   "repo": "CeresNets",
   "netID": "C1-640-34-LEPNED-I8",
   "title": "Ceres net C1-640-34-LEPNED-I8",
   "body": "Lepned tune of Ceres net C1-640-34-I8",
   "sourceOnnxPath": "/mnt/deve/cout/nets/lepdev_c1_640_34_KL30_body32_PONLY_aug_2500up_folded_trt.onnx",
+
+  // Optional: files for the engine CNET, for graphics cards and for processors.
+  // Without sourceOnnxPath they are added to a release that exists already.
+  //"sourceGpuPath": "/mnt/deve/cout/nets/<name>-GPU.cnet",
+  //"sourceCpuPath": "/mnt/deve/cout/nets/<name>-CPU.cnet",
 
   // draft=false => upload to a draft, verify, then auto-publish.
   // draft=true  => upload to a draft and stop (you publish manually in the GitHub UI).

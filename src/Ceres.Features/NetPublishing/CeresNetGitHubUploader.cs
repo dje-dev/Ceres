@@ -22,12 +22,14 @@ using System.Threading;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.IO.Compression;
+using System.Linq;
 using System.Collections.Generic;
 using System.Text.Json.Serialization;
 
 using Spectre.Console;
 
 using Ceres.Base.Misc;
+using Ceres.Chess.NNEvaluators.CNET;
 
 #endregion
 
@@ -36,8 +38,13 @@ namespace Ceres.Features.NetPublishing
   /// <summary>
   /// Automates publishing a Ceres neural-net (.onnx) as a GitHub Release on the
   /// CeresNets repository, producing an artifact that the existing
-  /// <see cref="CeresNetDownloader"/> can consume (a single {TAG}.zip asset whose
+  /// <see cref="CeresNetDownloader"/> can consume (a {TAG}.zip asset whose
   /// only entry is {TAG}.onnx, with TAG uppercased).
+  ///
+  /// The release can also have the files for the engine CNET: {TAG}-GPU.zip with
+  /// {TAG}-GPU.cnet for graphics cards and {TAG}-CPU.zip with {TAG}-CPU.cnet for
+  /// processors. They can be published together with the .onnx file, or added later
+  /// (to a release which exists already) by a config without sourceOnnxPath.
   ///
   /// Driven by a small JSON config file (see publish-example.json). The GitHub
   /// Personal Access Token is read from the environment variable
@@ -53,9 +60,6 @@ namespace Ceres.Features.NetPublishing
   /// </summary>
   public sealed class CeresNetGitHubUploader
   {
-    const string API = "https://api.github.com";
-    const string UPLOADS = "https://uploads.github.com";
-
     static readonly JsonSerializerOptions JSON_OPTS = new JsonSerializerOptions
     {
       AllowTrailingCommas = true,
@@ -99,9 +103,17 @@ namespace Ceres.Features.NetPublishing
       string json = File.ReadAllText(jsonConfigPath);
       UploaderConfig config = JsonSerializer.Deserialize<UploaderConfig>(json, JSON_OPTS)
                               ?? throw new Exception($"Could not parse config file {jsonConfigPath}.");
-      config.Validate();
 
-      new CeresNetGitHubUploader(config, ResolveToken()).Execute();
+      try
+      {
+        config.Validate();
+        new CeresNetGitHubUploader(config, ResolveToken()).Execute();
+      }
+      catch (Exception e)
+      {
+        ConsoleUtils.WriteLineColored(ConsoleColor.Red, $"Not published: {e.Message}");
+        System.Environment.ExitCode = 1;
+      }
     }
 
 
@@ -137,20 +149,30 @@ namespace Ceres.Features.NetPublishing
 
       ConsoleUtils.WriteLineColored(ConsoleColor.White, $"Publishing CeresNet to {cfg.Owner}/{cfg.Repo}");
       Console.WriteLine($"  tag/release : {cfg.Tag}");
-      Console.WriteLine($"  asset       : {cfg.AssetName}");
-      Console.WriteLine($"  inner entry : {cfg.InnerName}");
-      Console.WriteLine($"  source onnx : {cfg.SourceOnnxPath}");
+      foreach (Asset asset in cfg.Assets)
+      {
+        Console.WriteLine($"  asset       : {asset.Name} with {asset.InnerName} from {asset.SourcePath}");
+      }
       Console.WriteLine($"  final state : {(cfg.Draft ? "DRAFT (you publish manually)" : "PUBLISHED (auto after verify)")}");
 
       string tempDir = Directory.CreateTempSubdirectory().FullName;
       try
       {
-        string zipPath = BuildZip(tempDir);
-        long zipSize = new FileInfo(zipPath).Length;
-        ConsoleUtils.WriteLineColored(ConsoleColor.Gray, $"Built {cfg.AssetName}: {zipSize:N0} bytes.");
+        CheckSources();
+        List<(Asset Asset, string ZipPath, long ZipSize)> zips = new();
+        foreach (Asset asset in cfg.Assets)
+        {
+          string zipPath = BuildZip(asset, tempDir);
+          long zipSize = new FileInfo(zipPath).Length;
+          ConsoleUtils.WriteLineColored(ConsoleColor.Gray, $"Built {asset.Name}: {zipSize:N0} bytes.");
+          zips.Add((asset, zipPath, zipSize));
+        }
 
         ReleaseInfo release = FindOrCreateRelease();
-        UploadAssetWithRetry(release, zipPath, zipSize, console);
+        foreach ((Asset asset, string zipPath, long zipSize) in zips)
+        {
+          UploadAssetWithRetry(release, asset, zipPath, zipSize, console);
+        }
 
         if (!cfg.Draft)
         {
@@ -162,7 +184,10 @@ namespace Ceres.Features.NetPublishing
           // Construct the canonical published URL from owner/repo/tag. (release.HtmlUrl was
           // captured at draft-creation time and is an "untagged-..." URL until the release is published.)
           ConsoleUtils.WriteLineColored(ConsoleColor.Green, $"Done. Release published: https://github.com/{cfg.Owner}/{cfg.Repo}/releases/tag/{cfg.Tag}");
-          Console.WriteLine($"Downloadable at: https://github.com/{cfg.Owner}/{cfg.Repo}/releases/download/{cfg.Tag}/{cfg.AssetName}");
+          foreach (Asset asset in cfg.Assets)
+          {
+            Console.WriteLine($"Downloadable at: https://github.com/{cfg.Owner}/{cfg.Repo}/releases/download/{cfg.Tag}/{asset.Name}");
+          }
         }
         else
         {
@@ -196,23 +221,42 @@ namespace Ceres.Features.NetPublishing
     #region Zip build
 
     /// <summary>
-    /// Builds {TAG}.zip in tempDir containing exactly one entry named {TAG}.onnx
-    /// (the inner name CeresNetDownloader expects). Uses SmallestSize to minimize
-    /// upload bytes over the slow link, at the cost of extra local CPU time.
+    /// Checks that all source files are there, and that those for the engine CNET are complete,
+    /// made for the right kind of device, and made from the same net.
     /// </summary>
-    string BuildZip(string tempDir)
+    void CheckSources()
     {
-      if (!File.Exists(cfg.SourceOnnxPath))
+      foreach (Asset asset in cfg.Assets)
       {
-        throw new FileNotFoundException($"Source onnx not found: {cfg.SourceOnnxPath}");
+        if (!File.Exists(asset.SourcePath))
+        {
+          throw new FileNotFoundException($"Source file not found: {asset.SourcePath}");
+        }
       }
 
-      string zipPath = Path.Combine(tempDir, cfg.AssetName);
-      ConsoleUtils.WriteLineColored(ConsoleColor.Gray, $"Compressing {cfg.SourceOnnxPath} -> {cfg.AssetName} (entry {cfg.InnerName}); this can take a while...");
+      string gpuNet = string.IsNullOrWhiteSpace(cfg.SourceGpuPath) ? null : NNEvaluatorCNET.CheckFile(cfg.SourceGpuPath, forProcessor: false);
+      string cpuNet = string.IsNullOrWhiteSpace(cfg.SourceCpuPath) ? null : NNEvaluatorCNET.CheckFile(cfg.SourceCpuPath, forProcessor: true);
+      if (gpuNet != null && cpuNet != null && gpuNet != cpuNet)
+      {
+        throw new Exception("The files for graphics cards and for processors were made from different ONNX files, so they may be different nets "
+                          + "(if this is intended, publish them one after the other).");
+      }
+    }
+
+
+    /// <summary>
+    /// Builds the zip file of an asset in tempDir containing exactly one entry
+    /// (with the inner name CeresNetDownloader expects). Uses SmallestSize to minimize
+    /// upload bytes over the slow link, at the cost of extra local CPU time.
+    /// </summary>
+    string BuildZip(Asset asset, string tempDir)
+    {
+      string zipPath = Path.Combine(tempDir, asset.Name);
+      ConsoleUtils.WriteLineColored(ConsoleColor.Gray, $"Compressing {asset.SourcePath} -> {asset.Name} (entry {asset.InnerName}); this can take a while...");
 
       using (ZipArchive zip = ZipFile.Open(zipPath, ZipArchiveMode.Create))
       {
-        zip.CreateEntryFromFile(cfg.SourceOnnxPath, cfg.InnerName, CompressionLevel.SmallestSize);
+        zip.CreateEntryFromFile(asset.SourcePath, asset.InnerName, CompressionLevel.SmallestSize);
       }
       return zipPath;
     }
@@ -224,7 +268,7 @@ namespace Ceres.Features.NetPublishing
 
     ReleaseInfo FindOrCreateRelease()
     {
-      string getUrl = $"{API}/repos/{cfg.Owner}/{cfg.Repo}/releases/tags/{Uri.EscapeDataString(cfg.Tag)}";
+      string getUrl = $"{cfg.ApiUrl}/repos/{cfg.Owner}/{cfg.Repo}/releases/tags/{Uri.EscapeDataString(cfg.Tag)}";
       using (HttpRequestMessage req = NewRequest(HttpMethod.Get, getUrl))
       using (HttpResponseMessage resp = Send(req, TimeSpan.FromSeconds(30)))
       {
@@ -242,7 +286,7 @@ namespace Ceres.Features.NetPublishing
 
       // Not found: create. Always create as a draft so a partial upload is never
       // publicly visible; cfg.Draft decides whether we publish at the very end.
-      string createUrl = $"{API}/repos/{cfg.Owner}/{cfg.Repo}/releases";
+      string createUrl = $"{cfg.ApiUrl}/repos/{cfg.Owner}/{cfg.Repo}/releases";
       Dictionary<string, object> payload = new Dictionary<string, object>
       {
         ["tag_name"] = cfg.Tag,
@@ -273,7 +317,7 @@ namespace Ceres.Features.NetPublishing
 
     void PublishRelease(long releaseId)
     {
-      string url = $"{API}/repos/{cfg.Owner}/{cfg.Repo}/releases/{releaseId}";
+      string url = $"{cfg.ApiUrl}/repos/{cfg.Owner}/{cfg.Repo}/releases/{releaseId}";
       using HttpRequestMessage req = NewRequest(HttpMethod.Patch, url);
       req.Content = JsonBody(new Dictionary<string, object> { ["draft"] = false });
       using HttpResponseMessage resp = Send(req, TimeSpan.FromSeconds(30));
@@ -291,7 +335,7 @@ namespace Ceres.Features.NetPublishing
 
     List<AssetInfo> ListAssets(long releaseId)
     {
-      string url = $"{API}/repos/{cfg.Owner}/{cfg.Repo}/releases/{releaseId}/assets?per_page=100";
+      string url = $"{cfg.ApiUrl}/repos/{cfg.Owner}/{cfg.Repo}/releases/{releaseId}/assets?per_page=100";
       using HttpRequestMessage req = NewRequest(HttpMethod.Get, url);
       using HttpResponseMessage resp = Send(req, TimeSpan.FromSeconds(30));
       if (!resp.IsSuccessStatusCode)
@@ -304,7 +348,7 @@ namespace Ceres.Features.NetPublishing
 
     void DeleteAsset(long assetId)
     {
-      string url = $"{API}/repos/{cfg.Owner}/{cfg.Repo}/releases/assets/{assetId}";
+      string url = $"{cfg.ApiUrl}/repos/{cfg.Owner}/{cfg.Repo}/releases/assets/{assetId}";
       using HttpRequestMessage req = NewRequest(HttpMethod.Delete, url);
       using HttpResponseMessage resp = Send(req, TimeSpan.FromSeconds(30));
       if (!resp.IsSuccessStatusCode && resp.StatusCode != HttpStatusCode.NotFound)
@@ -314,19 +358,19 @@ namespace Ceres.Features.NetPublishing
     }
 
 
-    AssetInfo FindAsset(long releaseId)
+    AssetInfo FindAsset(long releaseId, string assetName)
     {
-      return ListAssets(releaseId).Find(a => string.Equals(a.Name, cfg.AssetName, StringComparison.Ordinal));
+      return ListAssets(releaseId).Find(a => string.Equals(a.Name, assetName, StringComparison.Ordinal));
     }
 
 
-    void UploadAssetWithRetry(ReleaseInfo release, string localZipPath, long localZipSize, IAnsiConsole console)
+    void UploadAssetWithRetry(ReleaseInfo release, Asset asset, string localZipPath, long localZipSize, IAnsiConsole console)
     {
       // Idempotent fast path: already fully uploaded with the right size.
-      AssetInfo existing = FindAsset(release.Id);
+      AssetInfo existing = FindAsset(release.Id, asset.Name);
       if (existing != null && existing.State == "uploaded" && existing.Size == localZipSize)
       {
-        ConsoleUtils.WriteLineColored(ConsoleColor.Green, $"Asset {cfg.AssetName} already uploaded ({localZipSize:N0} bytes); skipping upload.");
+        ConsoleUtils.WriteLineColored(ConsoleColor.Green, $"Asset {asset.Name} already uploaded ({localZipSize:N0} bytes); skipping upload.");
         return;
       }
 
@@ -339,28 +383,28 @@ namespace Ceres.Features.NetPublishing
           // Delete any pre-existing (possibly partial/stale) asset first — GitHub
           // rejects a duplicate asset name with 422. This is also how a dropped
           // upload from a prior run is "resumed": the partial is removed and resent.
-          AssetInfo current = FindAsset(release.Id);
+          AssetInfo current = FindAsset(release.Id, asset.Name);
           if (current != null)
           {
             if (current.State == "uploaded" && current.Size == localZipSize)
             {
               return; // finished in a prior attempt
             }
-            ConsoleUtils.WriteLineColored(ConsoleColor.Yellow, $"Removing existing asset {cfg.AssetName} (state={current.State}, size={current.Size:N0}) before (re)upload.");
+            ConsoleUtils.WriteLineColored(ConsoleColor.Yellow, $"Removing existing asset {asset.Name} (state={current.State}, size={current.Size:N0}) before (re)upload.");
             DeleteAsset(current.Id);
           }
 
-          UploadAssetOnce(release, localZipPath, localZipSize, console);
+          UploadAssetOnce(release, asset, localZipPath, localZipSize, console);
 
           // Verify the asset landed completely.
-          AssetInfo after = FindAsset(release.Id);
+          AssetInfo after = FindAsset(release.Id, asset.Name);
           if (after == null || after.State != "uploaded" || after.Size != localZipSize)
           {
-            throw new IOException($"Post-upload verification failed for {cfg.AssetName} "
+            throw new IOException($"Post-upload verification failed for {asset.Name} "
                                 + $"(state={after?.State ?? "missing"}, size={after?.Size ?? -1}, expected {localZipSize}).");
           }
 
-          ConsoleUtils.WriteLineColored(ConsoleColor.Green, $"Uploaded and verified {cfg.AssetName} ({localZipSize:N0} bytes).");
+          ConsoleUtils.WriteLineColored(ConsoleColor.Green, $"Uploaded and verified {asset.Name} ({localZipSize:N0} bytes).");
           return;
         }
         catch (Exception ex) when (IsRetryable(ex) && attempt < cfg.MaxUploadAttempts)
@@ -374,9 +418,9 @@ namespace Ceres.Features.NetPublishing
     }
 
 
-    void UploadAssetOnce(ReleaseInfo release, string localZipPath, long localZipSize, IAnsiConsole console)
+    void UploadAssetOnce(ReleaseInfo release, Asset asset, string localZipPath, long localZipSize, IAnsiConsole console)
     {
-      string uploadUrl = BuildUploadUrl(release);
+      string uploadUrl = BuildUploadUrl(release, asset);
 
       void DoPost(ProgressTask task)
       {
@@ -408,7 +452,7 @@ namespace Ceres.Features.NetPublishing
                .Start(ctx =>
                {
                  float sizeMB = MathF.Round(localZipSize / (1024f * 1024f), 1);
-                 ProgressTask task = ctx.AddTask($"[green]Uploading {cfg.AssetName} ({sizeMB:F1} mb)[/]",
+                 ProgressTask task = ctx.AddTask($"[green]Uploading {asset.Name} ({sizeMB:F1} mb)[/]",
                                                  new ProgressTaskSettings { MaxValue = localZipSize });
                  DoPost(task);
                });
@@ -416,7 +460,7 @@ namespace Ceres.Features.NetPublishing
     }
 
 
-    string BuildUploadUrl(ReleaseInfo release)
+    string BuildUploadUrl(ReleaseInfo release, Asset asset)
     {
       // upload_url is a URI template, e.g. ".../assets{?name,label}". Strip the template part.
       string baseUrl;
@@ -428,9 +472,9 @@ namespace Ceres.Features.NetPublishing
       }
       else
       {
-        baseUrl = $"{UPLOADS}/repos/{cfg.Owner}/{cfg.Repo}/releases/{release.Id}/assets";
+        baseUrl = $"{cfg.UploadsUrl}/repos/{cfg.Owner}/{cfg.Repo}/releases/{release.Id}/assets";
       }
-      return $"{baseUrl}?name={Uri.EscapeDataString(cfg.AssetName)}";
+      return $"{baseUrl}?name={Uri.EscapeDataString(asset.Name)}";
     }
 
     #endregion
@@ -440,7 +484,7 @@ namespace Ceres.Features.NetPublishing
 
     /// <summary>
     /// Optional: after publishing, download the net back via the same path
-    /// CeresNetDownloader uses and confirm the extracted onnx size matches.
+    /// CeresNetDownloader uses and confirm the sizes of the extracted files match.
     /// </summary>
     void VerifyRoundTrip()
     {
@@ -448,24 +492,27 @@ namespace Ceres.Features.NetPublishing
       string dir = Directory.CreateTempSubdirectory().FullName;
       try
       {
-        CeresNetDownloader downloader = new CeresNetDownloader();
-        (bool _, string fullNetworkPath) = downloader.DownloadCeresNetIfNeeded(cfg.Tag, dir, false);
+        foreach (Asset asset in cfg.Assets)
+        {
+          CeresNetDownloader downloader = new CeresNetDownloader();
+          (bool _, string fullNetworkPath) = downloader.DownloadCeresNetIfNeeded(asset.ID, dir, false);
 
-        if (fullNetworkPath == null || !File.Exists(fullNetworkPath))
-        {
-          ConsoleUtils.WriteLineColored(ConsoleColor.Yellow, "Round-trip download did not produce a file.");
-          return;
-        }
+          if (fullNetworkPath == null || !File.Exists(fullNetworkPath))
+          {
+            ConsoleUtils.WriteLineColored(ConsoleColor.Yellow, $"Round-trip download of {asset.Name} did not produce a file.");
+            continue;
+          }
 
-        long got = new FileInfo(fullNetworkPath).Length;
-        long src = new FileInfo(cfg.SourceOnnxPath).Length;
-        if (got != src)
-        {
-          ConsoleUtils.WriteLineColored(ConsoleColor.Yellow, $"Round-trip size mismatch: downloaded {got:N0} vs source {src:N0} bytes.");
-        }
-        else
-        {
-          ConsoleUtils.WriteLineColored(ConsoleColor.Green, $"Round-trip verified: downloaded {cfg.Tag}.onnx matches source size ({got:N0} bytes).");
+          long got = new FileInfo(fullNetworkPath).Length;
+          long src = new FileInfo(asset.SourcePath).Length;
+          if (got != src)
+          {
+            ConsoleUtils.WriteLineColored(ConsoleColor.Yellow, $"Round-trip size mismatch: downloaded {got:N0} vs source {src:N0} bytes.");
+          }
+          else
+          {
+            ConsoleUtils.WriteLineColored(ConsoleColor.Green, $"Round-trip verified: downloaded {asset.InnerName} matches source size ({got:N0} bytes).");
+          }
         }
       }
       finally
@@ -608,8 +655,14 @@ namespace Ceres.Features.NetPublishing
       /// <summary>Release description (GitHub release "body").</summary>
       public string Body { get; set; }
 
-      /// <summary>Local path to the source .onnx file to publish.</summary>
+      /// <summary>Local path to the source .onnx file to publish (optional if there is one of the others).</summary>
       public string SourceOnnxPath { get; set; }
+
+      /// <summary>Local path to the source .cnet file for graphics cards (optional).</summary>
+      public string SourceGpuPath { get; set; }
+
+      /// <summary>Local path to the source .cnet file for processors (optional).</summary>
+      public string SourceCpuPath { get; set; }
 
       /// <summary>Desired final state: true = leave as draft (publish manually); false = auto-publish after verify.</summary>
       public bool Draft { get; set; } = false;
@@ -624,10 +677,18 @@ namespace Ceres.Features.NetPublishing
       /// <summary>If true and publishing, re-download via CeresNetDownloader to confirm consumability (extra download).</summary>
       public bool VerifyRoundTrip { get; set; } = false;
 
+      /// <summary>Addresses of the GitHub API (others only for tests).</summary>
+      public string ApiUrl { get; set; } = "https://api.github.com";
+      public string UploadsUrl { get; set; } = "https://uploads.github.com";
+
       // Derived (case-sensitive, uppercased) names that CeresNetDownloader requires.
       [JsonIgnore] public string Tag => NetID.ToUpperInvariant();
-      [JsonIgnore] public string AssetName => Tag + ".zip";
-      [JsonIgnore] public string InnerName => Tag + ".onnx";
+      [JsonIgnore] public Asset[] Assets => new Asset[]
+      {
+        new(Tag, ".onnx", SourceOnnxPath),
+        new(Tag + CeresNetDownloader.GPU_SUFFIX, ".cnet", SourceGpuPath),
+        new(Tag + CeresNetDownloader.CPU_SUFFIX, ".cnet", SourceCpuPath)
+      }.Where(a => !string.IsNullOrWhiteSpace(a.SourcePath)).ToArray();
 
       public void Validate()
       {
@@ -635,9 +696,9 @@ namespace Ceres.Features.NetPublishing
         {
           throw new Exception("Config: 'netID' is required.");
         }
-        if (string.IsNullOrWhiteSpace(SourceOnnxPath))
+        if (Assets.Length == 0)
         {
-          throw new Exception("Config: 'sourceOnnxPath' is required.");
+          throw new Exception("Config: at least one of 'sourceOnnxPath', 'sourceGpuPath' and 'sourceCpuPath' is required.");
         }
         if (string.IsNullOrWhiteSpace(Owner))
         {
@@ -652,6 +713,16 @@ namespace Ceres.Features.NetPublishing
           MaxUploadAttempts = 6;
         }
       }
+    }
+
+
+    /// <summary>
+    /// A file of the release: ID.zip, with the entry ID + extension.
+    /// </summary>
+    public sealed record Asset(string ID, string Extension, string SourcePath)
+    {
+      public string Name => ID + ".zip";
+      public string InnerName => ID + Extension;
     }
 
 

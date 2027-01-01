@@ -62,7 +62,7 @@ namespace Ceres.Chess.NNEvaluators.CNET
     /// <summary>
     /// Ends of the names (without extension) of files which are only for graphics cards or only for processors.
     /// </summary>
-    const string GPU_SUFFIX = "-GPU", CPU_SUFFIX = "-CPU";
+    const string GPU_SUFFIX = CeresNetDownloader.GPU_SUFFIX, CPU_SUFFIX = CeresNetDownloader.CPU_SUFFIX;
 
     readonly string description;
     readonly bool onProcessor;
@@ -253,6 +253,31 @@ namespace Ceres.Chess.NNEvaluators.CNET
     /// <param name="netID">name of the net or its ONNX or .cnet file, with or without directory</param>
     /// <param name="forProcessor"></param>
     public static string FindFile(string netID, bool forProcessor) => FileNames(netID, forProcessor).Select(Locate).FirstOrDefault(f => f != null);
+
+
+    /// <summary>
+    /// The ID with which the file of a net for this kind of device can be downloaded if there is none on this computer, otherwise null.
+    /// </summary>
+    internal static string MissingFile(string netID, bool forProcessor)
+    {
+      bool isExact = netID.EndsWith(CNETFile.EXTENSION, StringComparison.OrdinalIgnoreCase);
+      return isExact || FindFile(netID, forProcessor) != null ? null : WithoutSuffix(NameOf(netID)) + (forProcessor ? CPU_SUFFIX : GPU_SUFFIX);
+    }
+
+
+    /// <summary>
+    /// Checks that a file is complete and made for this kind of device. Returns a checksum of the ONNX file from which it was made.
+    /// </summary>
+    public static string CheckFile(string fileName, bool forProcessor)
+    {
+      CNETFile file = new(fileName);
+      file.CheckContent();
+      if (forProcessor ? file.ProcessorConstantsBytes == 0 : !file.HasKernels)
+      {
+        throw new Exception($"{fileName} is not a file for {(forProcessor ? "processors" : "graphics cards")}.");
+      }
+      return file.ONNXFileChecksum;
+    }
 
 
     /// <summary>
