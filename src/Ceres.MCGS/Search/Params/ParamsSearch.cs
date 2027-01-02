@@ -644,6 +644,19 @@ public record ParamsSearch
   public float ActionHeadWeightInV = 0f;
 
   /// <summary>
+  /// Whenever the action head provides the value of unvisited moves, this value is never lower than
+  ///   V of the node + ActionHeadFloorSlope * ln(P / P of the best move)
+  /// where P is the policy as stored in the node (after temperature). The selection then subtracts its
+  /// constant reduction for action values as before.
+  ///
+  /// Reason: if the action head underrates a move (typically a sacrifice) it may never be visited, and the
+  /// error is never corrected. The policy is a second opinion about the move, the better one of both counts.
+  ///
+  /// Always active together with the action head; 0 restores the former behavior (for comparisons).
+  /// </summary>
+  public float ActionHeadFloorSlope = 0.15f;
+
+  /// <summary>
   /// Nonzero values cause greater exploration at nodes with high uncertainty
   /// (applied based on node uncertainty).
   /// </summary>

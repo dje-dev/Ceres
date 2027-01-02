@@ -1069,13 +1069,16 @@ public partial class MCGSEngine
       ref readonly CompressedActionVector actionVectorRef = ref (hasAction
          ? ref actions.Span[policyActionIndex]
          : ref EMPTY_ACTION_VECTOR);
+      bool actionHeadInUse = Manager.ParamsSelect.FPUMode == ParamsSelect.FPUType.ActionHead
+                          || Manager.ParamsSelect.FPUModeAtRoot == ParamsSelect.FPUType.ActionHead;
       node.SetPolicy(effectivePolicySoftmax, ParamsSelect.MinPolicyProbability,
                      in position,
                      moves,
                      in policies.Span[policyActionIndex],
                      Manager.NNEvaluator0.HasAction,
                      in actionVectorRef, // TODO: pass structs using in for performance
-                     Manager.NNEvaluator0.PolicyReturnedSameOrderMoveList);
+                     Manager.NNEvaluator0.PolicyReturnedSameOrderMoveList,
+                     actionHeadInUse ? Manager.ParamsSearch.ActionHeadFloorSlope : 0);
 
       const bool DEBUG = false;
       if (node.Graph.Store.HasState)

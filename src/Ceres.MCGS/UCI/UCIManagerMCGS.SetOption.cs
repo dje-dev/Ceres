@@ -173,8 +173,8 @@ public partial class UCIManagerMCGS
   float fpuAtRoot = new ParamsSelect().FPUValueAtRoot;
 
   /// <summary>
-  /// If enabled, moves not yet visited are valued by the action head of the network (see
-  /// ParamsSelect.EnableActionHead).
+  /// If enabled, moves not yet visited are valued by the action head of the network
+  /// (ParamsSelect.FPUMode and FPUModeAtRoot are then both set to FPUType.ActionHead).
   /// </summary>
   bool enableActionHead = false;
 

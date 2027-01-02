@@ -66,7 +66,8 @@ public record ParamsSelect
     Same,
 
     /// <summary>
-    /// Use per-move value from the neural network action head.
+    /// Use per-move value from the neural network action head (UCI option EnableActionHead).
+    /// To be set for both FPUMode and FPUModeAtRoot.
     /// Falls back to Reduction when action data is unavailable.
     /// </summary>
     ActionHead,
@@ -387,33 +388,6 @@ public record ParamsSelect
 
   [CeresOption(Name = "fpu-type-at-root", Desc = "Type of first play urgency (root nodes)", Default = "PolicyImputedRPO")]
   public FPUType FPUModeAtRoot = FPUType.PolicyImputedRPO;
-
-  /// <summary>
-  /// If the action head of the network provides the first play urgency of each unvisited child
-  /// (requires a network with an action head). Also available as UCI option EnableActionHead.
-  ///
-  /// This is only a shortcut for FPUMode and FPUModeAtRoot, both set to FPUType.ActionHead
-  /// (or back to their defaults, if switched off again).
-  /// </summary>
-  [JsonIgnore]
-  public bool EnableActionHead
-  {
-    get => GetFPUMode(false) == FPUType.ActionHead && GetFPUMode(true) == FPUType.ActionHead;
-    set
-    {
-      if (value)
-      {
-        FPUMode = FPUType.ActionHead;
-        FPUModeAtRoot = FPUType.ActionHead;
-      }
-      else if (EnableActionHead)
-      {
-        ParamsSelect defaults = new();
-        FPUMode = defaults.FPUMode;
-        FPUModeAtRoot = defaults.FPUModeAtRoot;
-      }
-    }
-  }
 
   [CeresOption(Name = "fpu-value", Desc = "FPU constant used at root node", Default = "0.44")]
   public float FPUValue = USE_ZZTUNE ? 0.33f : 0.98416f;

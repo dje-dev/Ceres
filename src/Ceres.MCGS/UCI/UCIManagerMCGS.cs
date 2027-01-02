@@ -330,7 +330,8 @@ public partial class UCIManagerMCGS
       // Apply ActionHead settings if enabled
       if (enableActionHead)
       {
-        parms.EnableActionHead = true;
+        parms.FPUMode = ParamsSelect.FPUType.ActionHead;
+        parms.FPUModeAtRoot = ParamsSelect.FPUType.ActionHead;
       }
 
       SelectModifier?.Invoke(parms);

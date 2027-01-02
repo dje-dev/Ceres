@@ -326,12 +326,14 @@ public readonly partial struct GNode : IComparable<GNode>, IEquatable<GNode>
   /// <param name="mgPos"></param>
   /// <param name="moves"></param>
   /// <param name="policyVector"></param>
+  /// <param name="actionFloorSlope">see ParamsSearch.ActionHeadFloorSlope (0 if not in use)</param>
   [SkipLocalsInit]
   public void SetPolicy(float policySoftmax, float minPolicyProbability,
                         in MGPosition mgPos, MGMoveList moves,
                         in CompressedPolicyVector policyVector,
                         bool hasAction, in CompressedActionVector actionVector,
-                        bool returnedMovesAreInSameOrderAsMGMoveList)
+                        bool returnedMovesAreInSameOrderAsMGMoveList,
+                        float actionFloorSlope)
   {
     // Create new move array which also includes unpacked associated policy vector probabilities
     Span<FP16> childrenProbabilites = stackalloc FP16[moves.NumMovesUsed];
@@ -355,6 +357,13 @@ public readonly partial struct GNode : IComparable<GNode>, IEquatable<GNode>
       for (int i = 0; i < numUsedPolicyMoves; i++)
       {
         float actionV = hasAction ? (float)actionVector[i].W - (float)actionVector[i].L : float.NaN;
+        if (hasAction && actionFloorSlope > 0)
+        {
+          // Action values are from the perspective of the opponent, hence Min (NaN remains NaN).
+          float logRatioP = MathF.Log(childrenProbabilites[i] / childrenProbabilites[0]);
+          actionV = MathF.Min(actionV, -(thisRef.V + actionFloorSlope * logRatioP));
+        }
+
         children[i].SetUnexpandedValues(ArrayUtils.GetItem(validLZMovesUsed, i),
                                         ArrayUtils.GetItem(childrenProbabilites, i),
                                         actionV, actionU: FP16.NaN);
