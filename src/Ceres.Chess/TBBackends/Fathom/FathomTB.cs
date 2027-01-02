@@ -225,10 +225,9 @@ namespace Ceres.Chess.TBBackends.Fathom
     /// Probes the Distance to Zero table (DTZ),
     /// intended for probing at root.
     /// 
-    /// The Fathom documentation describes this as not thread safe,
-    /// therefore the implementation is protected with a lock.
-    /// However the lock is placed at a lower level to limit the scope
-    /// to what is believed the most limited necessary to preserve thread safety.
+    /// The documentation of the original Fathom describes this as not thread safe.
+    /// This implementation is: DTZ and WDL probes use the same code (FathomProbe.probe_table), which only reads
+    /// once a table is initialized. The initialization of each table is protected by a lock of its own.
     /// 
     /// </summary>
     /// <param name="fen"></param>
